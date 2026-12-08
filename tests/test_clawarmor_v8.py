@@ -79,6 +79,14 @@ class IncrementalReaderTests(BaseCase):
         self.assertEqual(reader.new_lines(), ["line-3"])
         self.assertEqual(reader.new_lines(), [])
 
+    def test_initialize_skips_existing_history(self):
+        self.append("old-failure")
+        reader = ca.IncrementalLogReader([str(self.log)], self.config.state_file, self.logger)
+        reader.initialize()
+        self.assertEqual(reader.new_lines(), [])
+        self.append("new-failure")
+        self.assertEqual(reader.new_lines(), ["new-failure"])
+
     def test_rotation_restarts_from_beginning(self):
         reader = ca.IncrementalLogReader([str(self.log)], self.config.state_file, self.logger)
         self.append("old-1")

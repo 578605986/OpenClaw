@@ -83,6 +83,9 @@ if ! crontab -l 2>/dev/null | grep -q 'clawarmor digest'; then
     log "已配置每 3 小时汇总邮件 (clawarmor digest)"
 fi
 
+# 首次安装先把偏移定位到日志末尾，禁止回放历史失败记录
+python3 /opt/clawarmor/src/clawarmor_v8.py init-offset
+
 systemctl enable clawarmor
 systemctl restart clawarmor
 sleep 2

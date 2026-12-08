@@ -41,6 +41,8 @@ clawarmor list                # 封禁列表
 clawarmor trust 1.2.3.4 备注   # 加入可信出口
 clawarmor ban 1.2.3.4         # 手动封禁
 clawarmor unban 1.2.3.4       # 手动解封
+clawarmor digest              # 立即生成并发送一次汇总邮件
+clawarmor init-offset         # 偏移定位到日志末尾（安装时自动执行，防历史回放）
 ```
 
 ## 汇总邮件推送（替代旧 clawarmor-monitor.py）

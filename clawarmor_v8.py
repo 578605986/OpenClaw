@@ -251,6 +251,21 @@ class IncrementalLogReader:
         atomic_write_json(self.state_file, self.state)
         return collected
 
+    def initialize(self) -> None:
+        """把当前日志末尾标记为已读，避免首次启动回放历史记录造成误封。"""
+        for path in self.paths:
+            info = self._stat(path)
+            if info is None:
+                continue
+            inode, size = info
+            head_len = min(256, size)
+            self.state[path] = {
+                "inode": inode, "offset": size,
+                "head": self._head_hash(path, head_len) if head_len else "",
+                "head_len": head_len,
+            }
+        atomic_write_json(self.state_file, self.state)
+
     def reset(self) -> None:
         self.state = {}
         atomic_write_json(self.state_file, self.state)
@@ -804,7 +819,8 @@ def build_parser() -> Any:
     import argparse
     parser = argparse.ArgumentParser(description=f"ClawArmor v{__version__}")
     parser.add_argument("command", choices=[
-        "monitor", "once", "list", "ban", "unban", "trust", "diagnose", "digest", "reset-offset"])
+        "monitor", "once", "list", "ban", "unban", "trust", "diagnose", "digest",
+        "init-offset", "reset-offset"])
     parser.add_argument("ip", nargs="?", default="")
     parser.add_argument("note", nargs="?", default="")
     return parser
@@ -849,9 +865,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         sent, html_body = armor.send_digest()
         print(html_body)
         return 0 if (sent or not armor.config.email_enabled) else 1
+    elif command == "init-offset":
+        armor.reader.initialize()
+        print("日志偏移已定位到当前末尾，历史日志不会回放")
     elif command == "reset-offset":
         armor.reader.reset()
-        print("日志读取偏移已重置")
+        print("日志读取偏移已重置（下次将回放全部历史日志，请谨慎）")
     return 0
 
 
