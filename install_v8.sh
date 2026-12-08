@@ -57,6 +57,7 @@ Environment=CLAWARMOR_STATE=/opt/clawarmor/v8_state.json
 Environment=CLAWARMOR_BAN_DB=/opt/clawarmor/v8_ban_db.json
 Environment=CLAWARMOR_GEO_CACHE=/opt/clawarmor/geo_cache.json
 Environment=CLAWARMOR_TRUSTED=/etc/clawarmor/trusted_ips.txt
+Environment=CLAWARMOR_KEYS=/etc/clawarmor/known_keys.txt
 Environment=CLAWARMOR_AUTH_LOGS=/var/log/auth.log,/var/log/secure
 Environment=CLAWARMOR_SERVER_NAME=%H
 ExecStart=/usr/bin/python3 /opt/clawarmor/src/clawarmor_v8.py monitor
@@ -85,6 +86,8 @@ fi
 
 # 首次安装先把偏移定位到日志末尾，禁止回放历史失败记录
 python3 /opt/clawarmor/src/clawarmor_v8.py init-offset
+# 以历史成功登录中的密钥指纹作为信任基线（动态出口 IP 不再误报）
+python3 /opt/clawarmor/src/clawarmor_v8.py key-init
 
 systemctl enable clawarmor
 systemctl restart clawarmor

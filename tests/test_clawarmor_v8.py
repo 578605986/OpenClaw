@@ -31,6 +31,7 @@ class BaseCase(unittest.TestCase):
             log_file=str(self.root / "armor.log"),
             state_file=str(self.root / "state.json"),
             trusted_file=str(self.root / "trusted.txt"),
+            key_file=str(self.root / "keys.txt"),
             ban_db=str(self.root / "bans.json"),
             geo_cache=str(self.root / "geo.json"),
             config_dir=str(self.root / "etc"),
@@ -181,6 +182,31 @@ class FirewallTests(BaseCase):
         self.assertFalse(fw.unban("not-an-ip"))
 
 
+class KeyTrustTests(BaseCase):
+    def test_known_key_login_is_silent_from_any_ip(self):
+        armor = self.armor()
+        self.assertTrue(armor.known_keys.add("SHA256:KNOWNKEY", "本人密钥"))
+        line = "Accepted publickey for root from 198.51.100.20 port 4321 ssh2: ED25519 SHA256:KNOWNKEY"
+        self.append(line)
+        armor.run_once()
+        self.assertEqual(len(self.notices), 0)
+        self.assertEqual(len(armor.trusted.learned), 0)
+
+    def test_unknown_key_login_alerts(self):
+        armor = self.armor()
+        line = "Accepted publickey for root from 198.51.100.20 port 4321 ssh2: ED25519 SHA256:NEWKEY"
+        self.append(line)
+        armor.run_once()
+        self.assertEqual(len(self.notices), 1)
+
+    def test_key_init_extracts_from_log(self):
+        self.append("Accepted publickey for root from 198.51.100.20 port 1 ssh2: ED25519 SHA256:ABCDEF")
+        armor = self.armor()
+        count = armor.known_keys.init_from_logs([str(self.log)])
+        self.assertEqual(count, 1)
+        self.assertTrue(armor.known_keys.is_known("SHA256:ABCDEF"))
+
+
 class DigestTests(BaseCase):
     def test_digest_html_contains_stats_and_no_secret(self):
         self.append("Failed password for invalid user test from 203.0.113.10 port 12345 ssh2")
@@ -192,6 +218,8 @@ class DigestTests(BaseCase):
         self.assertIn("198.51.100.20", body)
         self.assertIn("失败尝试", body)
         self.assertIn("已封禁", body)
+        self.assertIn("24 小时攻击趋势", body)
+        self.assertIn("密钥信任已启用", body)
         self.assertNotIn("sender_password", body)
 
     def test_digest_sends_once_when_enabled(self):

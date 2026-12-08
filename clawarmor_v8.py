@@ -62,6 +62,7 @@ FAILED_RE = re.compile(
 )
 ACCEPTED_RE = re.compile(
     r"Accepted\s+(?P<method>\S+)\s+for\s+(?P<user>\S+)\s+from\s+" + IP_PATTERN + r"\s+port\s+\d+"
+    r"(?:\s+.*?(?P<fingerprint>SHA256:[A-Za-z0-9+/=]+))?"
 )
 
 
@@ -116,6 +117,8 @@ class SecurityConfig:
         "CLAWARMOR_STATE", "/opt/clawarmor/v8_state.json"))
     trusted_file: str = field(default_factory=lambda: os.environ.get(
         "CLAWARMOR_TRUSTED", "/etc/clawarmor/trusted_ips.txt"))
+    key_file: str = field(default_factory=lambda: os.environ.get(
+        "CLAWARMOR_KEYS", "/etc/clawarmor/known_keys.txt"))
     ban_db: str = field(default_factory=lambda: os.environ.get(
         "CLAWARMOR_BAN_DB", "/opt/clawarmor/v8_ban_db.json"))
     geo_cache: str = field(default_factory=lambda: os.environ.get(
@@ -339,6 +342,67 @@ class TrustedIPs:
         return valid_ip(ip) not in self.learned
 
 
+class KnownKeys:
+    """按密钥指纹信任，彻底摆脱动态出口 IP 白名单。"""
+
+    def __init__(self, key_file: str, logger: SecureLogger) -> None:
+        self.key_file = key_file
+        self.logger = logger
+        self.keys: Dict[str, str] = {}
+        self._load()
+
+    def _load(self) -> None:
+        try:
+            with open(self.key_file, "r", encoding="utf-8") as fh:
+                for raw in fh:
+                    item = raw.split("#", 1)[0].strip()
+                    if not item.startswith("SHA256:"):
+                        continue
+                    self.keys[item] = raw.split("#", 1)[1].strip() if "#" in raw else "known"
+        except FileNotFoundError:
+            pass
+
+    def is_known(self, fingerprint: str) -> bool:
+        return bool(fingerprint) and fingerprint in self.keys
+
+    def add(self, fingerprint: str, note: str = "manual") -> bool:
+        fingerprint = fingerprint.strip()
+        if not fingerprint.startswith("SHA256:"):
+            return False
+        os.makedirs(os.path.dirname(self.key_file) or ".", mode=0o700, exist_ok=True)
+        with open(self.key_file, "a", encoding="utf-8") as fh:
+            fh.write(f"{fingerprint}  # {note}\n")
+        os.chmod(self.key_file, stat.S_IRUSR | stat.S_IWUSR)
+        self.keys[fingerprint] = note
+        return True
+
+    def init_from_logs(self, paths: Iterable[str]) -> int:
+        """从历史成功登录中提取密钥指纹作为基线。"""
+        found: Set[str] = set()
+        for path in paths:
+            try:
+                with open(path, "rb") as fh:
+                    fh.seek(0, os.SEEK_END)
+                    size = fh.tell()
+                    fh.seek(max(0, size - 4 * 1024 * 1024))
+                    text = fh.read().decode("utf-8", errors="replace")
+            except OSError:
+                continue
+            for line in text.splitlines():
+                if "Accepted publickey" not in line:
+                    continue
+                match = re.search(r"(SHA256:[A-Za-z0-9+/=]+)", line)
+                if match:
+                    found.add(match.group(1))
+        os.makedirs(os.path.dirname(self.key_file) or ".", mode=0o700, exist_ok=True)
+        with open(self.key_file, "w", encoding="utf-8") as fh:
+            for fingerprint in sorted(found):
+                fh.write(f"{fingerprint}  # 初始化基线\n")
+        os.chmod(self.key_file, stat.S_IRUSR | stat.S_IWUSR)
+        self.keys = {fp: "初始化基线" for fp in found}
+        return len(found)
+
+
 class FirewallManager:
     """独立链封禁；所有命令均为参数列表，禁止经过 shell 解释。"""
 
@@ -547,6 +611,7 @@ class SecurityEvent:
     ip: str
     user: str = "-"
     method: str = "-"
+    fingerprint: str = ""
     count: int = 0
     at: str = field(default_factory=lambda: iso(utc_now()))
 
@@ -569,6 +634,7 @@ class ClawArmorV8:
             os.path.join(os.path.dirname(self.config.state_file), "learned_ips.json"),
             self.logger,
         )
+        self.known_keys = KnownKeys(self.config.key_file, self.logger)
         self.bans: Dict[str, dict] = load_json(self.config.ban_db, {})
         self.attempts: Dict[str, Deque[datetime]] = defaultdict(deque)
         self.events: Dict[str, datetime] = {}
@@ -593,7 +659,8 @@ class ClawArmorV8:
                     events.append(SecurityEvent(
                         "accepted", ip,
                         user=accepted.group("user"),
-                        method=accepted.group("method")))
+                        method=accepted.group("method"),
+                        fingerprint=accepted.group("fingerprint") or ""))
         return events
 
     def _save_bans(self) -> None:
@@ -651,6 +718,9 @@ class ClawArmorV8:
     def handle_accepted(self, event: SecurityEvent) -> None:
         if self.trusted.is_trusted(event.ip):
             return
+        # 已知密钥从任意出口登录均视为本人，彻底消除代理/VPN 动态 IP 误报
+        if event.method == "publickey" and self.known_keys.is_known(event.fingerprint):
+            return
         first = self.trusted.first_sighting(event.ip)
         self.trusted.learn(event.ip, event.user)
         if not first or not self._cooldown_ok(f"login:{event.ip}"):
@@ -663,6 +733,7 @@ class ClawArmorV8:
             "IP": event.ip,
             "用户": event.user,
             "认证方式": event.method,
+            "密钥指纹": event.fingerprint or "无（密码登录）",
             "时间": event.at,
             "归属地": f"{location.get('country', '-')} {location.get('city', '-')}",
             "运营商": location.get("isp", "-"),
@@ -706,10 +777,13 @@ class ClawArmorV8:
             print(f"{ip} | {data.get('banned_at', '-')} | {data.get('reason', '-')} | "
                   f"{loc.get('country', '-')}/{loc.get('city', '-')}")
 
-    def collect_digest_stats(self, max_bytes: int = 2 * 1024 * 1024) -> Tuple[Dict[str, int], Dict[str, int]]:
-        """从认证日志尾部统计失败/成功来源，不依赖 lastb 等外部命令。"""
+    def collect_digest_stats(self, max_bytes: int = 2 * 1024 * 1024
+                             ) -> Tuple[Dict[str, int], Dict[str, int], Dict[str, str], List[int]]:
+        """从认证日志尾部统计失败/成功来源与 24 小时趋势，不依赖 lastb。"""
         failed: Dict[str, int] = defaultdict(int)
         accepted: Dict[str, int] = defaultdict(int)
+        fingerprints: Dict[str, str] = {}
+        hourly = [0] * 24
         for path in self.config.auth_logs:
             try:
                 with open(path, "rb") as fh:
@@ -723,75 +797,158 @@ class ClawArmorV8:
                 for event in self.parse_events([line]):
                     if event.kind == "failed":
                         failed[event.ip] += 1
+                        hour = self._event_hour(line)
+                        if hour is not None:
+                            hourly[hour] += 1
                     elif event.kind == "accepted":
                         accepted[event.ip] += 1
-        return dict(failed), dict(accepted)
+                        fingerprints[event.ip] = event.fingerprint or ""
+        return dict(failed), dict(accepted), fingerprints, hourly
+
+    @staticmethod
+    def _event_hour(line: str) -> Optional[int]:
+        try:
+            return datetime.fromisoformat(line[:19]).hour
+        except (ValueError, TypeError):
+            pass
+        try:
+            return datetime.strptime(line[:15], "%b %d %H:%M:%S").hour
+        except (ValueError, TypeError):
+            return None
 
     def build_digest_html(self) -> str:
-        failed, accepted = self.collect_digest_stats()
+        """响应式、表格布局、内联 CSS 的汇总邮件（兼容 Gmail/Outlook/Apple Mail）。"""
+        failed, accepted, fingerprints, hourly = self.collect_digest_stats()
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        top_failed = sorted(failed.items(), key=lambda kv: kv[1], reverse=True)[:12]
+        top_failed = sorted(failed.items(), key=lambda kv: kv[1], reverse=True)[:10]
         geo_cache = load_json(self.config.geo_cache, {})
+        peak = max(hourly) or 1
 
         def location(ip: str) -> str:
             item = geo_cache.get(ip, {})
             return f"{item.get('country', '-')} {item.get('city', '-')}".strip()
 
-        rows = "".join(
-            f"<tr><td style='padding:8px;border-bottom:1px solid #eee;font-family:monospace'>{html.escape(ip)}</td>"
-            f"<td style='padding:8px;border-bottom:1px solid #eee;text-align:center;color:#d63031'>{count}</td>"
-            f"<td style='padding:8px;border-bottom:1px solid #eee'>{html.escape(location(ip))}</td>"
-            f"<td style='padding:8px;border-bottom:1px solid #eee'>"
-            f"{'已封禁' if ip in self.bans else '监控中'}</td></tr>"
-            for ip, count in top_failed
+        def esc(value: Any) -> str:
+            return html.escape(str(value))
+
+        # 24 小时柱状趋势（表格单元格 + 高度百分比，纯内联样式）
+        trend_cells = "".join(
+            f"<td width='4.16%' align='center' valign='bottom' style='padding:0 1px;'>"
+            f"<table role='presentation' width='100%' cellspacing='0' cellpadding='0' border='0'>"
+            f"<tr><td height='{int(52 * count / peak)}' bgcolor='#0984e3' "
+            f"style='font-size:0;line-height:0;'>&nbsp;</td></tr>"
+            f"<tr><td height='{52 - int(52 * count / peak)}' style='font-size:0;line-height:0;'>&nbsp;</td></tr>"
+            f"</table><span style='font-size:9px;color:#888;'>{h:02d}</span></td>"
+            for h, count in enumerate(hourly)
         )
+        rows = "".join(
+            f"<tr><td style='padding:9px 8px;border-bottom:1px solid #eee;font-family:Consolas,monospace;font-size:12px;'>{esc(ip)}</td>"
+            f"<td style='padding:9px 8px;border-bottom:1px solid #eee;text-align:center;color:#d63031;font-weight:700;'>{count}</td>"
+            f"<td style='padding:9px 8px;border-bottom:1px solid #eee;font-size:12px;'>{esc(location(ip))}</td>"
+            f"<td style='padding:9px 8px;border-bottom:1px solid #eee;font-size:12px;'>"
+            f"<span style='background:{'#ffeaa7' if ip not in self.bans else '#ff7675'};padding:2px 7px;border-radius:9px;'>"
+            f"{'已封禁' if ip in self.bans else '监控中'}</span></td></tr>"
+            for ip, count in top_failed
+        ) or "<tr><td colspan='4' style='padding:16px;color:#999;text-align:center;'>窗口内无攻击记录</td></tr>"
         ban_rows = "".join(
-            f"<li style='padding:4px 0'>{html.escape(ip)} · "
-            f"{html.escape(str(data.get('banned_at', '-')))} · "
-            f"{html.escape(str(data.get('reason', '-')))}</li>"
+            f"<tr><td style='padding:7px 0;border-bottom:1px solid #f1f2f6;font-family:Consolas,monospace;font-size:12px;'>{esc(ip)}</td>"
+            f"<td style='padding:7px 0;border-bottom:1px solid #f1f2f6;font-size:12px;color:#666;'>{esc(data.get('banned_at', '-'))}</td>"
+            f"<td style='padding:7px 0;border-bottom:1px solid #f1f2f6;font-size:12px;color:#666;'>{esc(data.get('reason', '-'))}</td></tr>"
             for ip, data in list(self.bans.items())[:10]
-        ) or "<li style='color:#999'>暂无封禁记录</li>"
+        ) or "<tr><td colspan='3' style='padding:12px;color:#999;'>暂无封禁记录</td></tr>"
         accepted_rows = "".join(
-            f"<li style='padding:4px 0'>{html.escape(ip)} · {count} 次 · "
-            f"{html.escape(location(ip))}</li>"
+            f"<tr><td style='padding:7px 0;border-bottom:1px solid #f1f2f6;font-family:Consolas,monospace;font-size:12px;'>{esc(ip)}</td>"
+            f"<td style='padding:7px 0;border-bottom:1px solid #f1f2f6;font-size:12px;color:#666;'>{count} 次 · {esc(location(ip))}</td>"
+            f"<td style='padding:7px 0;border-bottom:1px solid #f1f2f6;font-size:11px;color:#888;'>"
+            f"{esc(fingerprints.get(ip, '无指纹')) or '密码登录'}</td></tr>"
             for ip, count in sorted(accepted.items(), key=lambda kv: kv[1], reverse=True)[:10]
-        ) or "<li style='color:#999'>窗口内无成功登录</li>"
+        ) or "<tr><td colspan='3' style='padding:12px;color:#999;'>窗口内无成功登录</td></tr>"
 
         return f"""<!DOCTYPE html>
-<html><head><meta charset="UTF-8"></head>
-<body style="margin:0;padding:20px;background:#f5f6fa;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;">
-<div style="max-width:820px;margin:0 auto;background:#fff;border-radius:14px;overflow:hidden;box-shadow:0 8px 30px rgba(0,0,0,.08);">
-  <div style="background:linear-gradient(135deg,#2d3436,#0984e3);color:#fff;padding:28px 30px;">
-    <h1 style="margin:0;font-size:24px;">🛡️ ClawArmor 安全汇总</h1>
-    <p style="margin:8px 0 0;opacity:.9;font-size:14px;">{html.escape(self.config.server_name)} · {now} · v{__version__}</p>
-  </div>
-  <div style="display:flex;justify-content:space-around;padding:22px;background:#fafafa;">
-    <div style="text-align:center"><div style="font-size:30px;font-weight:700;color:#d63031">{sum(failed.values())}</div><div style="color:#666;font-size:13px">失败尝试</div></div>
-    <div style="text-align:center"><div style="font-size:30px;font-weight:700;color:#e17055">{len(failed)}</div><div style="color:#666;font-size:13px">攻击源</div></div>
-    <div style="text-align:center"><div style="font-size:30px;font-weight:700;color:#00b894">{len(accepted)}</div><div style="color:#666;font-size:13px">成功登录源</div></div>
-    <div style="text-align:center"><div style="font-size:30px;font-weight:700;color:#0984e3">{len(self.bans)}</div><div style="color:#666;font-size:13px">已封禁</div></div>
-  </div>
-  <div style="padding:0 30px 20px;">
-    <h2 style="font-size:17px;color:#2d3436;">攻击来源 TOP 12</h2>
-    <table style="width:100%;border-collapse:collapse;font-size:13px;">
-      <thead><tr style="background:#0984e3;color:#fff;"><th style="padding:10px;text-align:left">IP</th><th style="padding:10px">次数</th><th style="padding:10px;text-align:left">归属地</th><th style="padding:10px">状态</th></tr></thead>
-      <tbody>{rows}</tbody>
-    </table>
-  </div>
-  <div style="padding:0 30px 20px;">
-    <h2 style="font-size:17px;color:#2d3436;">封禁清单</h2>
-    <ul style="margin:0;padding-left:18px;color:#555;font-size:13px;">{ban_rows}</ul>
-  </div>
-  <div style="padding:0 30px 20px;">
-    <h2 style="font-size:17px;color:#2d3436;">成功登录来源</h2>
-    <ul style="margin:0;padding-left:18px;color:#555;font-size:13px;">{accepted_rows}</ul>
-  </div>
-  <div style="padding:16px 30px;background:#fff3cd;color:#856404;font-size:13px;">
-    可信出口 {len(self.trusted.networks)} 条 · 已学习出口 {len(self.trusted.learned)} 个 ·
-    若内网穿透 IP 变化时收到告警，请执行 <code>clawarmor trust &lt;IP&gt;</code>。
-  </div>
-  <div style="padding:16px 30px;text-align:center;color:#aaa;font-size:12px;">ClawArmor v{__version__} 自动生成 · 请勿直接回复</div>
-</div></body></html>"""
+<html lang="zh-CN"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<style>
+@media only screen and (max-width:600px) {{
+  .container {{ width:100% !important; }}
+  .kpi {{ display:block !important; width:100% !important; padding:8px 0 !important; }}
+  .stack {{ display:block !important; width:100% !important; }}
+}}
+@media (prefers-color-scheme:dark) {{
+  .card {{ background-color:#1e272e !important; }}
+  .text {{ color:#d2dae2 !important; }}
+  .muted {{ color:#a4b0be !important; }}
+}}
+</style></head>
+<body style="margin:0;padding:0;background-color:#f1f2f6;font-family:Arial,Helvetica,sans-serif;">
+<span style="display:none;font-size:1px;color:#f1f2f6;line-height:1px;max-height:0;max-width:0;opacity:0;">
+ClawArmor 安全汇总 · {esc(sum(failed.values()))} 次失败尝试 · {esc(len(self.bans))} 个封禁
+</span>
+<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" bgcolor="#f1f2f6">
+<tr><td align="center" style="padding:24px 12px;">
+<table role="presentation" class="container card" width="600" cellspacing="0" cellpadding="0" border="0"
+       bgcolor="#ffffff" style="width:600px;max-width:600px;background-color:#ffffff;border-radius:14px;overflow:hidden;">
+<tr><td bgcolor="#0b3d64" style="background-color:#0b3d64;padding:26px 30px;color:#ffffff;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0"><tr>
+    <td style="font-size:22px;font-weight:bold;">🛡️ ClawArmor 安全汇总</td>
+    <td align="right" style="font-size:11px;color:#b8e0ff;">AUTO REPORT</td>
+  </tr></table>
+  <div style="font-size:13px;color:#cfe8ff;padding-top:8px;">{esc(self.config.server_name)} · {esc(now)} · v{__version__}</div>
+</td></tr>
+<tr><td bgcolor="#f8f9fa" style="background-color:#f8f9fa;padding:18px 14px;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0"><tr>
+    <td class="kpi" width="25%" align="center" style="padding:6px;">
+      <div style="font-size:28px;font-weight:bold;color:#d63031;">{sum(failed.values())}</div>
+      <div class="muted" style="font-size:12px;color:#636e72;">失败尝试</div></td>
+    <td class="kpi" width="25%" align="center" style="padding:6px;">
+      <div style="font-size:28px;font-weight:bold;color:#e17055;">{len(failed)}</div>
+      <div class="muted" style="font-size:12px;color:#636e72;">攻击源</div></td>
+    <td class="kpi" width="25%" align="center" style="padding:6px;">
+      <div style="font-size:28px;font-weight:bold;color:#00b894;">{len(accepted)}</div>
+      <div class="muted" style="font-size:12px;color:#636e72;">登录来源</div></td>
+    <td class="kpi" width="25%" align="center" style="padding:6px;">
+      <div style="font-size:28px;font-weight:bold;color:#0984e3;">{len(self.bans)}</div>
+      <div class="muted" style="font-size:12px;color:#636e72;">已封禁</div></td>
+  </tr></table>
+</td></tr>
+<tr><td style="padding:20px 30px 6px;">
+  <div class="text" style="font-size:16px;font-weight:bold;color:#2d3436;">24 小时攻击趋势</div>
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin-top:10px;">
+  <tr>{trend_cells}</tr></table>
+</td></tr>
+<tr><td style="padding:16px 30px 6px;">
+  <div class="text" style="font-size:16px;font-weight:bold;color:#2d3436;">攻击来源 TOP 10</div>
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin-top:10px;border-collapse:collapse;">
+  <tr bgcolor="#0984e3" style="color:#ffffff;font-size:12px;">
+    <th align="left" style="padding:9px 8px;">IP</th><th style="padding:9px 8px;">次数</th>
+    <th align="left" style="padding:9px 8px;">归属地</th><th style="padding:9px 8px;">状态</th></tr>
+  {rows}</table>
+</td></tr>
+<tr><td style="padding:16px 30px 6px;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0"><tr>
+    <td class="stack" width="50%" valign="top" style="padding-right:8px;">
+      <div class="text" style="font-size:15px;font-weight:bold;color:#2d3436;">封禁清单</div>
+      <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0">{ban_rows}</table>
+    </td>
+    <td class="stack" width="50%" valign="top" style="padding-left:8px;">
+      <div class="text" style="font-size:15px;font-weight:bold;color:#2d3436;">成功登录来源</div>
+      <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0">{accepted_rows}</table>
+    </td>
+  </tr></table>
+</td></tr>
+<tr><td style="padding:16px 30px;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" bgcolor="#fff8e1"
+         style="background-color:#fff8e1;border-left:4px solid #fdcb6e;">
+  <tr><td style="padding:14px 16px;font-size:12px;color:#7a5b00;">
+    <b>密钥信任已启用</b>：已知密钥从任意出口登录均静默，不再需要维护动态 IP 白名单。<br>
+    可信 IP 段 {len(self.trusted.networks)} 条 · 已知密钥 {len(self.known_keys.keys)} 把。<br>
+    新增密钥请执行 <code>clawarmor trust-key SHA256:...</code>。
+  </td></tr></table>
+</td></tr>
+<tr><td bgcolor="#f8f9fa" style="background-color:#f8f9fa;padding:16px 30px;text-align:center;
+        font-size:11px;color:#a4b0be;">ClawArmor v{__version__} 自动生成 · 请勿直接回复</td></tr>
+</table>
+</td></tr></table></body></html>"""
 
     def send_digest(self) -> Tuple[bool, str]:
         """生成并发送定时汇总邮件，返回（是否发送, HTML）。"""
@@ -811,6 +968,7 @@ class ClawArmorV8:
         print(f"可信清单: {self.config.trusted_file}")
         print(f"已封禁: {len(self.bans)}")
         print(f"已学习出口: {len(self.trusted.learned)}")
+        print(f"已知密钥指纹: {len(self.known_keys.keys)}")
         print(f"干跑模式: {self.config.dry_run}")
         print(f"邮件通知: {self.config.email_enabled}")
 
@@ -819,8 +977,8 @@ def build_parser() -> Any:
     import argparse
     parser = argparse.ArgumentParser(description=f"ClawArmor v{__version__}")
     parser.add_argument("command", choices=[
-        "monitor", "once", "list", "ban", "unban", "trust", "diagnose", "digest",
-        "init-offset", "reset-offset"])
+        "monitor", "once", "list", "ban", "unban", "trust", "trust-key", "key-init",
+        "diagnose", "digest", "init-offset", "reset-offset"])
     parser.add_argument("ip", nargs="?", default="")
     parser.add_argument("note", nargs="?", default="")
     return parser
@@ -859,6 +1017,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         ok = armor.trusted.add(ip, args.note)
         print(f"加入可信清单 {ip}: {'成功' if ok else '失败'}")
         return 0 if ok else 1
+    elif command == "trust-key":
+        ok = armor.known_keys.add(args.ip, args.note or "manual")
+        print(f"登记密钥指纹 {args.ip}: {'成功' if ok else '失败（格式应为 SHA256:...）'}")
+        return 0 if ok else 1
+    elif command == "key-init":
+        count = armor.known_keys.init_from_logs(armor.config.auth_logs)
+        print(f"已从历史成功登录提取 {count} 把密钥写入 {armor.config.key_file}")
     elif command == "diagnose":
         armor.diagnose()
     elif command == "digest":

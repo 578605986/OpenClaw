@@ -43,7 +43,21 @@ clawarmor ban 1.2.3.4         # 手动封禁
 clawarmor unban 1.2.3.4       # 手动解封
 clawarmor digest              # 立即生成并发送一次汇总邮件
 clawarmor init-offset         # 偏移定位到日志末尾（安装时自动执行，防历史回放）
+clawarmor key-init            # 从历史日志提取密钥指纹基线（安装时自动执行）
+clawarmor trust-key SHA256:xx # 登记新密钥指纹
 ```
+
+## 动态出口 IP：按密钥指纹信任（推荐）
+
+内网穿透 / 代理软件测试会导致出口 IP 随时变化，维护 IP 白名单不可行。v8.1 改为**按密钥指纹信任**：
+
+- 安装时 `key-init` 从历史 `Accepted publickey` 日志提取 `SHA256:` 指纹，写入 `/etc/clawarmor/known_keys.txt`。
+- 已知密钥从任意 IP 成功登录 → **完全静默**，不告警、不记录为陌生出口。
+- 未知密钥或密码登录成功 → 立即告警，包含密钥指纹与归属地。
+- 合法新密钥用 `clawarmor trust-key SHA256:xxx 备注` 登记。
+- IP 白名单只保留内网段与真正固定的可信 IP；动态出口不要写入。
+
+借鉴了 CrowdSec 的分层白名单思路（parser 层 IP/CIDR、postoverflow 层表达式），把「昂贵/易变的判断」放到事件层之后。
 
 ## 汇总邮件推送（替代旧 clawarmor-monitor.py）
 
