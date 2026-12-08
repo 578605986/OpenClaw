@@ -47,7 +47,7 @@ try:
 except ImportError:  # 邮件加密为可选项，缺失时仅禁用邮件通知
     Fernet = None  # type: ignore
 
-__version__ = "8.0.0"
+__version__ = "8.1.0"
 
 LOCAL_NETWORKS = (
     "127.0.0.0/8", "::1/128",
