@@ -173,6 +173,35 @@ class FirewallTests(BaseCase):
         self.assertFalse(fw.unban("not-an-ip"))
 
 
+class DigestTests(BaseCase):
+    def test_digest_html_contains_stats_and_no_secret(self):
+        self.append("Failed password for invalid user test from 203.0.113.10 port 12345 ssh2")
+        self.append("Failed password for root from 203.0.113.11 port 12346 ssh2")
+        self.append("Accepted publickey for root from 198.51.100.20 port 4321 ssh2: ED25519 ABC")
+        armor = self.armor()
+        body = armor.build_digest_html()
+        self.assertIn("203.0.113.10", body)
+        self.assertIn("198.51.100.20", body)
+        self.assertIn("失败尝试", body)
+        self.assertIn("已封禁", body)
+        self.assertNotIn("sender_password", body)
+
+    def test_digest_sends_once_when_enabled(self):
+        self.append("Failed password for root from 203.0.113.10 port 12345 ssh2")
+        armor = self.armor()
+        sent, body = armor.send_digest()
+        self.assertTrue(sent)
+        self.assertEqual(len(self.notices), 1)
+        self.assertIn("ClawArmor", self.notices[0])
+
+    def test_digest_does_not_send_when_disabled(self):
+        self.config.email_enabled = False
+        armor = self.armor()
+        sent, body = armor.send_digest()
+        self.assertFalse(sent)
+        self.assertEqual(len(self.notices), 0)
+
+
 class SecurityTests(BaseCase):
     def test_no_tls_verification_bypass_in_source(self):
         source = Path("/app/clawarmor_v8.py").read_text(encoding="utf-8")

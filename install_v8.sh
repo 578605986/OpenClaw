@@ -58,6 +58,7 @@ Environment=CLAWARMOR_BAN_DB=/opt/clawarmor/v8_ban_db.json
 Environment=CLAWARMOR_GEO_CACHE=/opt/clawarmor/geo_cache.json
 Environment=CLAWARMOR_TRUSTED=/etc/clawarmor/trusted_ips.txt
 Environment=CLAWARMOR_AUTH_LOGS=/var/log/auth.log,/var/log/secure
+Environment=CLAWARMOR_SERVER_NAME=%H
 ExecStart=/usr/bin/python3 /opt/clawarmor/src/clawarmor_v8.py monitor
 Restart=always
 RestartSec=10
@@ -74,6 +75,12 @@ crontab -l > "$CONFIG_DIR/crontab.backup" 2>/dev/null || true
 if crontab -l 2>/dev/null | grep -q 'clawarmor'; then
     crontab -l 2>/dev/null | sed '/clawarmor/s/^/# DISABLED-BY-V8 /' | crontab -
     log "旧 ClawArmor 定时任务已注释，备份: $CONFIG_DIR/crontab.backup"
+fi
+
+# 定时汇总邮件：替代旧 clawarmor-monitor.py（每 3 小时）
+if ! crontab -l 2>/dev/null | grep -q 'clawarmor digest'; then
+    (crontab -l 2>/dev/null; echo "0 */3 * * * /usr/local/bin/clawarmor digest >> /var/log/clawarmor_v8.log 2>&1") | crontab -
+    log "已配置每 3 小时汇总邮件 (clawarmor digest)"
 fi
 
 systemctl enable clawarmor

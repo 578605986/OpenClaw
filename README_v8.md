@@ -43,6 +43,22 @@ clawarmor ban 1.2.3.4         # 手动封禁
 clawarmor unban 1.2.3.4       # 手动解封
 ```
 
+## 汇总邮件推送（替代旧 clawarmor-monitor.py）
+
+v8 内置 `digest` 命令，安装器会配置每 3 小时执行一次，生成与旧版同类的安全汇总报表并发送邮件：
+
+- 统计窗口内失败尝试、攻击源、成功登录来源、封禁清单、可信出口数量。
+- 数据来源为 `/var/log/auth.log` 尾部与 v8 本地状态，**不依赖 `lastb`**，且查询归属地只读本地缓存，不额外发网络请求。
+- 邮件正文全部 HTML 转义；SMTP 使用 `ssl.create_default_context()`，**不再禁用证书校验**。
+- 凭证从 `/etc/clawarmor/config.enc` 解密读取，兼容旧版字段；支持可选 `smtp_server` / `smtp_port`，默认 `smtp.qq.com:465`。
+- 旧版明文 `/opt/clawarmor/config.py` 迁移后会被替换为从加密配置读取的兼容 shim，权限 600。
+
+手动发送一次：
+
+```bash
+CLAWARMOR_EMAIL_ENABLED=1 clawarmor digest
+```
+
 ## 环境变量
 
 | 变量 | 默认值 | 说明 |

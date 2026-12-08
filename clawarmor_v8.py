@@ -134,6 +134,7 @@ class SecurityConfig:
     alert_cooldown: int = int(os.environ.get("CLAWARMOR_ALERT_COOLDOWN", "86400"))
     max_ban_list: int = int(os.environ.get("CLAWARMOR_MAX_BANS", "10000"))
     max_log_size: int = 10 * 1024 * 1024
+    server_name: str = os.environ.get("CLAWARMOR_SERVER_NAME", "Server-1")
     email_enabled: bool = os.environ.get("CLAWARMOR_EMAIL_ENABLED", "0") == "1"
     dry_run: bool = os.environ.get("CLAWARMOR_DRY_RUN", "0") == "1"
 
@@ -478,6 +479,11 @@ class Notifier:
         sender = str(credentials.get("sender_email", ""))
         password = str(credentials.get("sender_password", ""))
         receiver = str(credentials.get("receiver_email", ""))
+        smtp_server = str(credentials.get("smtp_server", "smtp.qq.com") or "smtp.qq.com")
+        try:
+            smtp_port = int(credentials.get("smtp_port", 465) or 465)
+        except (TypeError, ValueError):
+            smtp_port = 465
         if not all([sender, password, receiver]):
             return False
         message = MIMEMultipart("alternative")
@@ -487,7 +493,7 @@ class Notifier:
         message.attach(MIMEText(body, "html", "utf-8"))
         try:
             context = ssl.create_default_context()
-            with smtplib.SMTP_SSL("smtp.qq.com", 465, context=context) as server:
+            with smtplib.SMTP_SSL(smtp_server, smtp_port, context=context) as server:
                 server.login(sender, password)
                 server.sendmail(sender, [receiver], message.as_string())
             return True
@@ -511,6 +517,13 @@ class Notifier:
         )
         with self._lock:
             self.sender(safe_title, body)
+
+    def send_html(self, subject: str, body: str) -> bool:
+        """发送完整 HTML 报表（用于定时汇总邮件）。"""
+        if not self.config.email_enabled:
+            return False
+        with self._lock:
+            return bool(self.sender(html.escape(subject), body))
 
 
 @dataclass
@@ -678,6 +691,104 @@ class ClawArmorV8:
             print(f"{ip} | {data.get('banned_at', '-')} | {data.get('reason', '-')} | "
                   f"{loc.get('country', '-')}/{loc.get('city', '-')}")
 
+    def collect_digest_stats(self, max_bytes: int = 2 * 1024 * 1024) -> Tuple[Dict[str, int], Dict[str, int]]:
+        """从认证日志尾部统计失败/成功来源，不依赖 lastb 等外部命令。"""
+        failed: Dict[str, int] = defaultdict(int)
+        accepted: Dict[str, int] = defaultdict(int)
+        for path in self.config.auth_logs:
+            try:
+                with open(path, "rb") as fh:
+                    fh.seek(0, os.SEEK_END)
+                    size = fh.tell()
+                    fh.seek(max(0, size - max_bytes))
+                    text = fh.read().decode("utf-8", errors="replace")
+            except OSError:
+                continue
+            for line in text.splitlines():
+                for event in self.parse_events([line]):
+                    if event.kind == "failed":
+                        failed[event.ip] += 1
+                    elif event.kind == "accepted":
+                        accepted[event.ip] += 1
+        return dict(failed), dict(accepted)
+
+    def build_digest_html(self) -> str:
+        failed, accepted = self.collect_digest_stats()
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        top_failed = sorted(failed.items(), key=lambda kv: kv[1], reverse=True)[:12]
+        geo_cache = load_json(self.config.geo_cache, {})
+
+        def location(ip: str) -> str:
+            item = geo_cache.get(ip, {})
+            return f"{item.get('country', '-')} {item.get('city', '-')}".strip()
+
+        rows = "".join(
+            f"<tr><td style='padding:8px;border-bottom:1px solid #eee;font-family:monospace'>{html.escape(ip)}</td>"
+            f"<td style='padding:8px;border-bottom:1px solid #eee;text-align:center;color:#d63031'>{count}</td>"
+            f"<td style='padding:8px;border-bottom:1px solid #eee'>{html.escape(location(ip))}</td>"
+            f"<td style='padding:8px;border-bottom:1px solid #eee'>"
+            f"{'已封禁' if ip in self.bans else '监控中'}</td></tr>"
+            for ip, count in top_failed
+        )
+        ban_rows = "".join(
+            f"<li style='padding:4px 0'>{html.escape(ip)} · "
+            f"{html.escape(str(data.get('banned_at', '-')))} · "
+            f"{html.escape(str(data.get('reason', '-')))}</li>"
+            for ip, data in list(self.bans.items())[:10]
+        ) or "<li style='color:#999'>暂无封禁记录</li>"
+        accepted_rows = "".join(
+            f"<li style='padding:4px 0'>{html.escape(ip)} · {count} 次 · "
+            f"{html.escape(location(ip))}</li>"
+            for ip, count in sorted(accepted.items(), key=lambda kv: kv[1], reverse=True)[:10]
+        ) or "<li style='color:#999'>窗口内无成功登录</li>"
+
+        return f"""<!DOCTYPE html>
+<html><head><meta charset="UTF-8"></head>
+<body style="margin:0;padding:20px;background:#f5f6fa;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;">
+<div style="max-width:820px;margin:0 auto;background:#fff;border-radius:14px;overflow:hidden;box-shadow:0 8px 30px rgba(0,0,0,.08);">
+  <div style="background:linear-gradient(135deg,#2d3436,#0984e3);color:#fff;padding:28px 30px;">
+    <h1 style="margin:0;font-size:24px;">🛡️ ClawArmor 安全汇总</h1>
+    <p style="margin:8px 0 0;opacity:.9;font-size:14px;">{html.escape(self.config.server_name)} · {now} · v{__version__}</p>
+  </div>
+  <div style="display:flex;justify-content:space-around;padding:22px;background:#fafafa;">
+    <div style="text-align:center"><div style="font-size:30px;font-weight:700;color:#d63031">{sum(failed.values())}</div><div style="color:#666;font-size:13px">失败尝试</div></div>
+    <div style="text-align:center"><div style="font-size:30px;font-weight:700;color:#e17055">{len(failed)}</div><div style="color:#666;font-size:13px">攻击源</div></div>
+    <div style="text-align:center"><div style="font-size:30px;font-weight:700;color:#00b894">{len(accepted)}</div><div style="color:#666;font-size:13px">成功登录源</div></div>
+    <div style="text-align:center"><div style="font-size:30px;font-weight:700;color:#0984e3">{len(self.bans)}</div><div style="color:#666;font-size:13px">已封禁</div></div>
+  </div>
+  <div style="padding:0 30px 20px;">
+    <h2 style="font-size:17px;color:#2d3436;">攻击来源 TOP 12</h2>
+    <table style="width:100%;border-collapse:collapse;font-size:13px;">
+      <thead><tr style="background:#0984e3;color:#fff;"><th style="padding:10px;text-align:left">IP</th><th style="padding:10px">次数</th><th style="padding:10px;text-align:left">归属地</th><th style="padding:10px">状态</th></tr></thead>
+      <tbody>{rows}</tbody>
+    </table>
+  </div>
+  <div style="padding:0 30px 20px;">
+    <h2 style="font-size:17px;color:#2d3436;">封禁清单</h2>
+    <ul style="margin:0;padding-left:18px;color:#555;font-size:13px;">{ban_rows}</ul>
+  </div>
+  <div style="padding:0 30px 20px;">
+    <h2 style="font-size:17px;color:#2d3436;">成功登录来源</h2>
+    <ul style="margin:0;padding-left:18px;color:#555;font-size:13px;">{accepted_rows}</ul>
+  </div>
+  <div style="padding:16px 30px;background:#fff3cd;color:#856404;font-size:13px;">
+    可信出口 {len(self.trusted.networks)} 条 · 已学习出口 {len(self.trusted.learned)} 个 ·
+    若内网穿透 IP 变化时收到告警，请执行 <code>clawarmor trust &lt;IP&gt;</code>。
+  </div>
+  <div style="padding:16px 30px;text-align:center;color:#aaa;font-size:12px;">ClawArmor v{__version__} 自动生成 · 请勿直接回复</div>
+</div></body></html>"""
+
+    def send_digest(self) -> Tuple[bool, str]:
+        """生成并发送定时汇总邮件，返回（是否发送, HTML）。"""
+        html_body = self.build_digest_html()
+        subject = f"🛡️ {self.config.server_name} ClawArmor 安全汇总 - {datetime.now().strftime('%m月%d日 %H:%M')}"
+        sent = self.notifier.send_html(subject, html_body)
+        if self.config.email_enabled:
+            self.logger.info(f"汇总邮件发送: {'成功' if sent else '失败'}")
+        else:
+            self.logger.info("邮件通知未启用，汇总仅输出到 stdout")
+        return sent, html_body
+
     def diagnose(self) -> None:
         print(f"ClawArmor v{__version__}")
         print(f"日志源: {', '.join(self.config.auth_logs)}")
@@ -693,7 +804,7 @@ def build_parser() -> Any:
     import argparse
     parser = argparse.ArgumentParser(description=f"ClawArmor v{__version__}")
     parser.add_argument("command", choices=[
-        "monitor", "once", "list", "ban", "unban", "trust", "diagnose", "reset-offset"])
+        "monitor", "once", "list", "ban", "unban", "trust", "diagnose", "digest", "reset-offset"])
     parser.add_argument("ip", nargs="?", default="")
     parser.add_argument("note", nargs="?", default="")
     return parser
@@ -734,6 +845,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0 if ok else 1
     elif command == "diagnose":
         armor.diagnose()
+    elif command == "digest":
+        sent, html_body = armor.send_digest()
+        print(html_body)
+        return 0 if (sent or not armor.config.email_enabled) else 1
     elif command == "reset-offset":
         armor.reader.reset()
         print("日志读取偏移已重置")
