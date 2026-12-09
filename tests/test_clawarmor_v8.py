@@ -422,6 +422,8 @@ class GeoLocationTests(BaseCase):
         self.assertEqual(ca.GeoLocationService._zh_city("Beijing"), "北京")
         self.assertEqual(ca.GeoLocationService._zh_city("Los Angeles"), "洛杉矶")
         self.assertEqual(ca.GeoLocationService._zh_city("Roubaix"), "鲁贝")
+        # 荷兰 ip-api 返回的 "Gemeente " 市镇前缀应剥离后再映射
+        self.assertEqual(ca.GeoLocationService._zh_city("Gemeente Echt-Susteren"), "埃赫特-叙斯特伦")
         # 映射表没有的城市保留原文
         self.assertEqual(ca.GeoLocationService._zh_city("SomeSmallTown"), "SomeSmallTown")
 

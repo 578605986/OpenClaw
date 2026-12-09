@@ -57,7 +57,7 @@ try:
 except ImportError:  # 邮件加密为可选项，缺失时仅禁用邮件通知
     Fernet = None  # type: ignore
 
-__version__ = "9.0.3"
+__version__ = "9.0.4"
 
 LOCAL_NETWORKS = (
     "127.0.0.0/8", "::1/128",
@@ -633,7 +633,9 @@ class GeoLocationService:
         text = str(name or "").strip()
         if not text or text == "-":
             return "-"
-        return CITY_ZH.get(text, text)
+        # 荷兰 ip-api 常返回 "Gemeente Xxx"（市镇前缀），剥离后再映射
+        stripped = re.sub(r"^Gemeente\s+", "", text, flags=re.IGNORECASE)
+        return CITY_ZH.get(text) or CITY_ZH.get(stripped, text)
 
     @staticmethod
     def _parse(source: str, data: Dict[str, Any]) -> Optional[Dict[str, str]]:
