@@ -47,7 +47,7 @@ try:
 except ImportError:  # 邮件加密为可选项，缺失时仅禁用邮件通知
     Fernet = None  # type: ignore
 
-__version__ = "8.4.0"
+__version__ = "8.4.1"
 
 LOCAL_NETWORKS = (
     "127.0.0.0/8", "::1/128",
@@ -1071,8 +1071,9 @@ class ClawArmorV8:
                                 if not fingerprints.get(ip))
         accepted_rows = "".join(
             f"<tr><td style='padding:8px 0;border-bottom:1px solid #f1f2f6;font-family:Consolas,monospace;font-size:12px;'>{esc(ip)}</td>"
-            f"<td style='padding:8px 0;border-bottom:1px solid #f1f2f6;font-size:12px;color:#666;'>{count} 次<br>"
-            f"<span style='color:#888;font-size:11px;'>{esc(location(ip, 22))} · 最近 {esc(last_seen.get(ip, '-'))}</span></td>"
+            f"<td style='padding:8px 0;border-bottom:1px solid #f1f2f6;font-size:12px;color:#666;'>{count} 次"
+            f"<br><span style='color:#888;font-size:11px;'>{esc(location(ip, 18))}</span>"
+            f"<br><span style='color:#aaa;font-size:11px;'>最近 {esc(last_seen.get(ip, '-'))}</span></td>"
             f"<td style='padding:8px 0;border-bottom:1px solid #f1f2f6;text-align:right;'>{auth_badge(ip)}</td></tr>"
             for ip, count in top_accepted
         ) or "<tr><td colspan='3' style='padding:12px;color:#999;'>窗口内无成功登录</td></tr>"
