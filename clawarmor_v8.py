@@ -47,7 +47,7 @@ try:
 except ImportError:  # 邮件加密为可选项，缺失时仅禁用邮件通知
     Fernet = None  # type: ignore
 
-__version__ = "8.3.0"
+__version__ = "8.4.0"
 
 LOCAL_NETWORKS = (
     "127.0.0.0/8", "::1/128",
@@ -908,12 +908,20 @@ class ClawArmorV8:
                   f"{loc.get('country', '-')}/{loc.get('city', '-')}")
 
     def collect_digest_stats(self, max_bytes: int = 2 * 1024 * 1024
-                             ) -> Tuple[Dict[str, int], Dict[str, int], Dict[str, str], List[int]]:
-        """从认证日志尾部统计失败/成功来源与 24 小时趋势，不依赖 lastb。"""
+                             ) -> Tuple[Dict[str, int], Dict[str, int], Dict[str, str],
+                                        List[int], Dict[str, Any]]:
+        """从认证日志尾部统计失败/成功来源与最近 24 小时分布，不依赖 lastb。
+
+        v8.4 修复：原实现按「小时号」聚合却忽略日期，跨天的同一小时会被叠加，
+        且标题写「24 小时」但实际统计范围是日志尾部字节数。改为真实 24h 滑窗。
+        """
         failed: Dict[str, int] = defaultdict(int)
         accepted: Dict[str, int] = defaultdict(int)
         fingerprints: Dict[str, str] = {}
         hourly = [0] * 24
+        last_seen: Dict[str, datetime] = {}
+        timed_out = 0
+        window_start = datetime.now() - timedelta(hours=24)
         for path in self.config.auth_logs:
             try:
                 with open(path, "rb") as fh:
@@ -924,31 +932,53 @@ class ClawArmorV8:
             except OSError:
                 continue
             for line in text.splitlines():
-                for event in self.parse_events([line]):
+                events = self.parse_events([line])
+                if not events:
+                    continue
+                stamp = self._event_time(line)
+                inside = stamp is not None and stamp >= window_start
+                for event in events:
                     if event.kind == "failed":
                         failed[event.ip] += 1
-                        hour = self._event_hour(line)
-                        if hour is not None:
-                            hourly[hour] += 1
+                        if inside:
+                            hourly[stamp.hour] += 1
+                        elif stamp is not None:
+                            timed_out += 1
                     elif event.kind == "accepted":
                         accepted[event.ip] += 1
                         fingerprints[event.ip] = event.fingerprint or ""
-        return dict(failed), dict(accepted), fingerprints, hourly
+                        if stamp is not None:
+                            previous = last_seen.get(event.ip)
+                            if previous is None or stamp > previous:
+                                last_seen[event.ip] = stamp
+        meta: Dict[str, Any] = {
+            "window_start": window_start.strftime("%m-%d %H:%M"),
+            "timed_out": timed_out,
+            "last_seen": {ip: value.strftime("%m-%d %H:%M") for ip, value in last_seen.items()},
+        }
+        return dict(failed), dict(accepted), fingerprints, hourly, meta
 
     @staticmethod
-    def _event_hour(line: str) -> Optional[int]:
+    def _event_time(line: str) -> Optional[datetime]:
+        """解析日志行时间戳；syslog 格式无年份，按当前年份推断并处理跨年。"""
         try:
-            return datetime.fromisoformat(line[:19]).hour
+            return datetime.fromisoformat(line[:19])
         except (ValueError, TypeError):
             pass
         try:
-            return datetime.strptime(line[:15], "%b %d %H:%M:%S").hour
+            parsed = datetime.strptime(line[:15], "%b %d %H:%M:%S")
         except (ValueError, TypeError):
             return None
+        now = datetime.now()
+        candidate = parsed.replace(year=now.year)
+        if candidate > now + timedelta(days=1):
+            candidate = candidate.replace(year=now.year - 1)
+        return candidate
 
     def build_digest_html(self) -> str:
         """响应式、表格布局、内联 CSS 的汇总邮件（兼容 Gmail/Outlook/Apple Mail）。"""
-        failed, accepted, fingerprints, hourly = self.collect_digest_stats()
+        failed, accepted, fingerprints, hourly, meta = self.collect_digest_stats()
+        last_seen = meta.get("last_seen", {})
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         top_failed = sorted(failed.items(), key=lambda kv: kv[1], reverse=True)[:10]
         top_accepted = sorted(accepted.items(), key=lambda kv: kv[1], reverse=True)[:10]
@@ -957,58 +987,75 @@ class ClawArmorV8:
             self.geo.get(addr, allow_wait=True)
         geo_cache = load_json(self.config.geo_cache, {})
         peak = max(hourly) or 1
+        BAR_HEIGHT = 64
 
-        def location(ip: str) -> str:
+        def location(ip: str, limit: int = 0) -> str:
             item = geo_cache.get(ip) or {}
             if item.get("failed"):
                 return "—"
             parts = [str(item.get(key) or "") for key in ("country", "city")]
             text = " ".join(part for part in parts if part and part != "-")
-            return text or "—"
+            if not text:
+                return "—"
+            if limit and len(text) > limit:
+                return text[: limit - 1] + "…"
+            return text
 
         def esc(value: Any) -> str:
             return html.escape(str(value))
 
-        # 24 小时柱状趋势（表格单元格 + 高度百分比，纯内联样式）
-        # 0 值不再留空：画 2px 基线，避免被误读为「数据缺失」
-        trend_cells = "".join(
-            f"<td width='4.16%' align='center' valign='bottom' style='padding:0 1px;'>"
-            f"<table role='presentation' width='100%' cellspacing='0' cellpadding='0' border='0'>"
-            f"<tr><td height='{max(2, int(52 * count / peak)) if count else 2}' "
-            f"bgcolor='{'#0984e3' if count else '#dfe6e9'}' "
-            f"style='font-size:0;line-height:0;'>&nbsp;</td></tr>"
-            f"<tr><td height='{52 - (max(2, int(52 * count / peak)) if count else 2)}' "
-            f"style='font-size:0;line-height:0;'>&nbsp;</td></tr>"
-            f"</table><span style='font-size:9px;color:{'#888' if count else '#ccc'};'>{h:02d}</span></td>"
-            for h, count in enumerate(hourly)
+        # 24 小时柱状趋势：空白行在上、色块在下，确保柱体贴底对齐。
+        # 0 值画 2px 灰色基线，避免整列空白被误读为「数据缺失」。
+        trend_cells = []
+        for hour, count in enumerate(hourly):
+            bar = max(2, int(BAR_HEIGHT * count / peak)) if count else 2
+            blank = BAR_HEIGHT - bar
+            label_color = "#5f6b7a" if count else "#c3cad2"
+            trend_cells.append(
+                f"<td width='4.16%' align='center' style='padding:0 1px;'>"
+                f"<table role='presentation' width='100%' cellspacing='0' cellpadding='0' border='0'>"
+                f"<tr><td height='{blank}' style='font-size:0;line-height:0;'>&nbsp;</td></tr>"
+                f"<tr><td height='{bar}' bgcolor='{'#0984e3' if count else '#dfe6e9'}' "
+                f"style='font-size:0;line-height:0;'>&nbsp;</td></tr>"
+                f"</table><div style='font-size:9px;color:{label_color};padding-top:3px;'>{hour:02d}</div></td>"
+            )
+        trend_cells = "".join(trend_cells)
+        peak_label = (
+            f"峰值 {peak} 次/小时 · 窗口 {esc(meta.get('window_start', '-'))} 至今"
+            + (f" · 另有 {meta.get('timed_out', 0)} 次早于窗口的失败未计入趋势" if meta.get("timed_out") else "")
         )
         rows = "".join(
             f"<tr><td style='padding:9px 8px;border-bottom:1px solid #eee;font-family:Consolas,monospace;font-size:12px;'>{esc(ip)}</td>"
             f"<td style='padding:9px 8px;border-bottom:1px solid #eee;text-align:center;color:#d63031;font-weight:700;'>{count}</td>"
-            f"<td style='padding:9px 8px;border-bottom:1px solid #eee;font-size:12px;'>{esc(location(ip))}</td>"
+            f"<td style='padding:9px 8px;border-bottom:1px solid #eee;font-size:12px;'>{esc(location(ip, 28))}</td>"
             f"<td style='padding:9px 8px;border-bottom:1px solid #eee;font-size:12px;'>"
             f"<span style='background:{'#ffeaa7' if ip not in self.bans else '#ff7675'};padding:2px 7px;border-radius:9px;'>"
             f"{'已封禁' if ip in self.bans else '监控中'}</span></td></tr>"
             for ip, count in top_failed
         ) or "<tr><td colspan='4' style='padding:16px;color:#999;text-align:center;'>窗口内无攻击记录</td></tr>"
+
         def ban_remain(data: dict) -> str:
             if data.get("manual"):
-                return "手动"
+                return "手动封禁（不自动解封）"
             expire = parse_time(str(data.get("expire_at", "")))
             if expire is None:
                 return "永久"
             left = int((expire - utc_now()).total_seconds())
             if left <= 0:
-                return "待解封"
-            return f"{left // 3600}h{(left % 3600) // 60}m 后解封"
+                return "即将解除"
+            if left < 3600:
+                return f"{left // 60} 分钟后自动解除"
+            return f"{left // 3600} 小时 {(left % 3600) // 60} 分后自动解除"
 
+        # 封禁清单改为整行三列，避免 50% 宽度挤压换行
         ban_rows = "".join(
-            f"<tr><td style='padding:7px 0;border-bottom:1px solid #f1f2f6;font-family:Consolas,monospace;font-size:12px;'>{esc(ip)}</td>"
-            f"<td style='padding:7px 0;border-bottom:1px solid #f1f2f6;font-size:12px;color:#666;'>"
-            f"{esc(ban_remain(data))}<br><span style='color:#aaa;font-size:11px;'>第 {data.get('strikes', 1)} 次 · {esc(location(ip))}</span></td>"
-            f"<td style='padding:7px 0;border-bottom:1px solid #f1f2f6;font-size:12px;color:#666;'>{esc(data.get('reason', '-'))}</td></tr>"
+            f"<tr><td style='padding:8px 8px;border-bottom:1px solid #f1f2f6;font-family:Consolas,monospace;font-size:12px;'>{esc(ip)}</td>"
+            f"<td style='padding:8px 8px;border-bottom:1px solid #f1f2f6;font-size:12px;color:#c0392b;'>{esc(ban_remain(data))}</td>"
+            f"<td style='padding:8px 8px;border-bottom:1px solid #f1f2f6;font-size:12px;color:#666;'>"
+            f"第 {data.get('strikes', 1)} 次 · {esc(location(ip, 24))}</td>"
+            f"<td style='padding:8px 8px;border-bottom:1px solid #f1f2f6;font-size:12px;color:#888;'>{esc(data.get('reason', '-'))}</td></tr>"
             for ip, data in list(self.bans.items())[:10]
-        ) or "<tr><td colspan='3' style='padding:12px;color:#999;'>暂无封禁记录</td></tr>"
+        ) or "<tr><td colspan='4' style='padding:12px;color:#999;'>暂无封禁记录</td></tr>"
         def auth_badge(ip: str) -> str:
             """有指纹标注为密钥登录，无指纹则明确标红为密码登录。"""
             fp = str(fingerprints.get(ip) or "")
@@ -1020,22 +1067,30 @@ class ClawArmorV8:
                     "border-radius:9px;font-size:11px;'>密码登录</span>")
 
         password_logins = [ip for ip in accepted if not fingerprints.get(ip)]
+        password_attempts = sum(count for ip, count in accepted.items()
+                                if not fingerprints.get(ip))
         accepted_rows = "".join(
-            f"<tr><td style='padding:7px 0;border-bottom:1px solid #f1f2f6;font-family:Consolas,monospace;font-size:12px;'>{esc(ip)}</td>"
-            f"<td style='padding:7px 0;border-bottom:1px solid #f1f2f6;font-size:12px;color:#666;'>{count} 次<br>"
-            f"<span style='color:#888;font-size:11px;'>{esc(location(ip))}</span></td>"
-            f"<td style='padding:7px 0;border-bottom:1px solid #f1f2f6;text-align:right;'>{auth_badge(ip)}</td></tr>"
+            f"<tr><td style='padding:8px 0;border-bottom:1px solid #f1f2f6;font-family:Consolas,monospace;font-size:12px;'>{esc(ip)}</td>"
+            f"<td style='padding:8px 0;border-bottom:1px solid #f1f2f6;font-size:12px;color:#666;'>{count} 次<br>"
+            f"<span style='color:#888;font-size:11px;'>{esc(location(ip, 22))} · 最近 {esc(last_seen.get(ip, '-'))}</span></td>"
+            f"<td style='padding:8px 0;border-bottom:1px solid #f1f2f6;text-align:right;'>{auth_badge(ip)}</td></tr>"
             for ip, count in top_accepted
         ) or "<tr><td colspan='3' style='padding:12px;color:#999;'>窗口内无成功登录</td></tr>"
+        # 用户明确保留密码登录（运维需要），因此不做「关闭密码认证」的建议，
+        # 改为在保留密码登录前提下真正可执行的补偿措施。
         hardening_block = (
             "<tr><td style='padding:4px 30px 16px;'>"
-            "<table role='presentation' width='100%' cellspacing='0' cellpadding='0' border='0' bgcolor='#ffeaea' "
-            "style='background-color:#ffeaea;border-left:4px solid #d63031;'>"
-            "<tr><td style='padding:14px 16px;font-size:12px;color:#8b0000;'>"
-            "<b>加固建议：仍在接受密码登录</b><br>"
-            f"窗口内有 {len(password_logins)} 个来源通过密码方式成功登录。"
-            "密码登录是暴力破解唯一可能的成功路径，建议改为仅密钥认证："
-            "<code>PasswordAuthentication no</code> 后重启 sshd，并确认密钥可正常登录再断开当前会话。"
+            "<table role='presentation' width='100%' cellspacing='0' cellpadding='0' border='0' bgcolor='#fff4e5' "
+            "style='background-color:#fff4e5;border-left:4px solid #e17055;'>"
+            "<tr><td style='padding:14px 16px;font-size:12px;color:#7a4b00;'>"
+            "<b>密码登录已保留（按运维需要）</b><br>"
+            f"最近 24 小时窗口内 {len(password_logins)} 个来源、共 {password_attempts} 次通过密码成功登录。"
+            "在保留密码登录的前提下，请确保以下几点，否则爆破防护形同虚设：<br>"
+            "1. root 密码为高强度随机串，且从未出现在聊天记录、工单、文档中；<br>"
+            "2. 安全组/防火墙仅放行必要来源，SSH 端口不要对 0.0.0.0/0 全开；<br>"
+            f"3. 保持封禁阈值 {self.config.ban_threshold} 次/{self.config.window_seconds} 秒，"
+            "ClawArmor 与 fail2ban 双保险同时生效；<br>"
+            "4. 定期执行 <code>clawarmor list</code> 复核封禁，异常登录用 <code>clawarmor trust-key</code> 区分。"
             "</td></tr></table></td></tr>"
         ) if password_logins else ""
 
@@ -1057,7 +1112,7 @@ class ClawArmorV8:
 </style></head>
 <body style="margin:0;padding:0;background-color:#f1f2f6;font-family:Arial,Helvetica,sans-serif;">
 <span style="display:none;font-size:1px;color:#f1f2f6;line-height:1px;max-height:0;max-width:0;opacity:0;">
-ClawArmor 安全汇总 · {esc(sum(failed.values()))} 次失败尝试 · {esc(len(self.bans))} 个封禁
+ClawArmor 安全汇总 · 24h 内 {esc(sum(hourly))} 次失败尝试 · {esc(len(self.bans))} 个封禁
 </span>
 <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" bgcolor="#f1f2f6">
 <tr><td align="center" style="padding:24px 12px;">
@@ -1073,11 +1128,11 @@ ClawArmor 安全汇总 · {esc(sum(failed.values()))} 次失败尝试 · {esc(le
 <tr><td bgcolor="#f8f9fa" style="background-color:#f8f9fa;padding:18px 14px;">
   <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0"><tr>
     <td class="kpi" width="25%" align="center" style="padding:6px;">
-      <div style="font-size:28px;font-weight:bold;color:#d63031;">{sum(failed.values())}</div>
-      <div class="muted" style="font-size:12px;color:#636e72;">失败尝试</div></td>
+      <div style="font-size:28px;font-weight:bold;color:#d63031;">{sum(hourly)}</div>
+      <div class="muted" style="font-size:12px;color:#636e72;">24h 失败尝试</div></td>
     <td class="kpi" width="25%" align="center" style="padding:6px;">
       <div style="font-size:28px;font-weight:bold;color:#e17055;">{len(failed)}</div>
-      <div class="muted" style="font-size:12px;color:#636e72;">攻击源</div></td>
+      <div class="muted" style="font-size:12px;color:#636e72;">攻击源（含历史）</div></td>
     <td class="kpi" width="25%" align="center" style="padding:6px;">
       <div style="font-size:28px;font-weight:bold;color:#00b894;">{len(accepted)}</div>
       <div class="muted" style="font-size:12px;color:#636e72;">登录来源</div></td>
@@ -1088,7 +1143,8 @@ ClawArmor 安全汇总 · {esc(sum(failed.values()))} 次失败尝试 · {esc(le
 </td></tr>
 <tr><td style="padding:20px 30px 6px;">
   <div class="text" style="font-size:16px;font-weight:bold;color:#2d3436;">24 小时攻击趋势</div>
-  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin-top:10px;">
+  <div class="muted" style="font-size:11px;color:#8a94a0;padding-top:3px;">{peak_label}</div>
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin-top:8px;">
   <tr>{trend_cells}</tr></table>
 </td></tr>
 <tr><td style="padding:16px 30px 6px;">
@@ -1100,16 +1156,20 @@ ClawArmor 安全汇总 · {esc(sum(failed.values()))} 次失败尝试 · {esc(le
   {rows}</table>
 </td></tr>
 <tr><td style="padding:16px 30px 6px;">
-  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0"><tr>
-    <td class="stack" width="50%" valign="top" style="padding-right:8px;">
-      <div class="text" style="font-size:15px;font-weight:bold;color:#2d3436;">封禁清单</div>
-      <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0">{ban_rows}</table>
-    </td>
-    <td class="stack" width="50%" valign="top" style="padding-left:8px;">
-      <div class="text" style="font-size:15px;font-weight:bold;color:#2d3436;">成功登录来源</div>
-      <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0">{accepted_rows}</table>
-    </td>
-  </tr></table>
+  <div class="text" style="font-size:16px;font-weight:bold;color:#2d3436;">封禁清单</div>
+  <div class="muted" style="font-size:11px;color:#8a94a0;padding-top:3px;">
+    首次封禁 {self.config.ban_time // 3600} 小时，重复违规格按 2 倍递增，上限 {self.config.max_ban_time // 86400} 天，到期自动解除。
+  </div>
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin-top:10px;border-collapse:collapse;">
+  <tr bgcolor="#f1f2f6" style="color:#5f6b7a;font-size:11px;">
+    <th align="left" style="padding:8px;">IP</th><th align="left" style="padding:8px;">解除时间</th>
+    <th align="left" style="padding:8px;">违规与归属地</th><th align="left" style="padding:8px;">原因</th></tr>
+  {ban_rows}</table>
+</td></tr>
+<tr><td style="padding:16px 30px 6px;">
+  <div class="text" style="font-size:16px;font-weight:bold;color:#2d3436;">成功登录来源</div>
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin-top:10px;border-collapse:collapse;">
+  {accepted_rows}</table>
 </td></tr>
 {hardening_block}
 <tr><td style="padding:16px 30px;">
@@ -1122,7 +1182,8 @@ ClawArmor 安全汇总 · {esc(sum(failed.values()))} 次失败尝试 · {esc(le
   </td></tr></table>
 </td></tr>
 <tr><td bgcolor="#f8f9fa" style="background-color:#f8f9fa;padding:16px 30px;text-align:center;
-        font-size:11px;color:#a4b0be;">ClawArmor v{__version__} 自动生成 · 请勿直接回复</td></tr>
+        font-size:11px;color:#a4b0be;">ClawArmor v{__version__} 自动生成 · 请勿直接回复<br>
+        统计口径：{', '.join(esc(p) for p in self.config.auth_logs)} 尾部最多 2MB；趋势图仅统计最近 24 小时</td></tr>
 </table>
 </td></tr></table></body></html>"""
 

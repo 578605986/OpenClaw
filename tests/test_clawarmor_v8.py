@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -308,22 +309,43 @@ class DigestTests(BaseCase):
         self.assertEqual(len(self.notices), 0)
 
 
-    def test_digest_marks_password_login_and_hardening_tip(self):
+    def test_digest_marks_password_login_and_compensation_tip(self):
         self.append("Accepted password for root from 203.0.113.9 port 2222 ssh2")
         armor = self.armor()
         body = armor.build_digest_html()
         self.assertIn("密码登录", body)
-        self.assertIn("加固建议", body)
-        self.assertIn("PasswordAuthentication no", body)
+        # 用户明确保留密码登录，提示必须是补偿措施，不能建议关闭密码认证
+        self.assertIn("密码登录已保留", body)
+        self.assertIn("安全组", body)
+        self.assertNotIn("PasswordAuthentication no", body)
         # 0 值小时必须有可见基线，不能整列空白
         self.assertIn("#dfe6e9", body)
 
-    def test_digest_omits_hardening_tip_when_all_key_based(self):
+    def test_digest_omits_compensation_tip_when_all_key_based(self):
         self.append("Accepted publickey for root from 198.51.100.20 port 4321 ssh2: "
                     "ED25519 SHA256:AAAABBBBCCCCDDDDEEEEFFFF")
         armor = self.armor()
         body = armor.build_digest_html()
-        self.assertNotIn("加固建议", body)
+        self.assertNotIn("密码登录已保留", body)
+
+    def test_trend_bars_align_bottom_without_valign(self):
+        self.append("Failed password for root from 203.0.113.10 port 12345 ssh2")
+        armor = self.armor()
+        body = armor.build_digest_html()
+        # 柱体贴底靠「空白行在上、色块在下」，不能再依赖 valign（邮件客户端不支持）
+        self.assertNotIn("valign='bottom'", body)
+        self.assertIn("峰值", body)
+
+    def test_trend_excludes_failures_older_than_24h(self):
+        old = (datetime.now() - timedelta(days=3)).strftime("%b %d %H:%M:%S")
+        self.append(f"{old} host sshd[1]: Failed password for root from 203.0.113.77 port 1 ssh2")
+        recent = (datetime.now() - timedelta(hours=1)).strftime("%b %d %H:%M:%S")
+        self.append(f"{recent} host sshd[1]: Failed password for root from 203.0.113.78 port 2 ssh2")
+        armor = self.armor()
+        failed, accepted, fingerprints, hourly, meta = armor.collect_digest_stats()
+        self.assertEqual(sum(hourly), 1)          # 只统计 24h 内的那条
+        self.assertEqual(meta["timed_out"], 1)    # 3 天前的被标记为窗口外
+        self.assertEqual(failed["203.0.113.77"], 1)  # 但总量仍保留
 
 
 class GeoLocationTests(BaseCase):
