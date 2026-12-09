@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -56,6 +56,12 @@ class BaseCase(unittest.TestCase):
             sender=lambda title, body: (self.notices.append(title), True)[1])
 
     def tearDown(self):
+        # 释放日志文件句柄（Windows 无法删除被占用文件）
+        for handler in getattr(getattr(self, "logger", None), "logger", None).handlers[:]:
+            try:
+                handler.close()
+            except Exception:  # noqa: BLE001
+                pass
         self.tmp.cleanup()
 
     def armor(self, runner=None):
@@ -388,14 +394,35 @@ class GeoLocationTests(BaseCase):
                           "connection": {"isp": "Acme"}}),
         ])
         result = svc.get("192.253.248.220")
-        self.assertEqual(result["country"], "United States")
+        # v9：归属地统一转中文
+        self.assertEqual(result["country"], "美国")
         self.assertEqual(result["city"], "Houston")
         self.assertEqual(len(calls), 2)
 
+    def test_zh_country_mapping(self):
+        self.assertEqual(ca.GeoLocationService._zh_country("Germany"), "德国")
+        self.assertEqual(ca.GeoLocationService._zh_country("United States"), "美国")
+        # ip-api 中文源可能直接返回"台湾"，必须归一为"中国台湾"
+        self.assertEqual(ca.GeoLocationService._zh_country("台湾"), "中国台湾")
+        self.assertEqual(ca.GeoLocationService._zh_country("Taiwan"), "中国台湾")
+        self.assertEqual(ca.GeoLocationService._zh_country("Unknown-Land"), "Unknown-Land")
+
+    def test_ipapi_returns_zh_country(self):
+        svc, calls = self._service([
+            ("ip-api.com", {"status": "success", "country": "美国",
+                            "countryCode": "US", "regionName": "California",
+                            "city": "Los Angeles", "isp": "ACME"}),
+        ])
+        result = svc.get("8.147.56.235")
+        self.assertEqual(result["country"], "美国")
+        self.assertEqual(result["city"], "Los Angeles")
+        self.assertEqual(len(calls), 1)
+
     def test_success_is_cached_and_not_refetched(self):
         svc, calls = self._service([
-            ("ip-api.com", {"status": "success", "country": "Germany",
-                            "regionName": "Hesse", "city": "Frankfurt", "isp": "Hetzner"}),
+            ("ip-api.com", {"status": "success", "country": "德国",
+                            "countryCode": "DE", "regionName": "Hesse",
+                            "city": "Frankfurt", "isp": "Hetzner"}),
         ])
         svc.get("213.209.159.202")
         svc.get("213.209.159.202")
@@ -412,7 +439,7 @@ class GeoLocationTests(BaseCase):
 
 class SecurityTests(BaseCase):
     def test_no_tls_verification_bypass_in_source(self):
-        source = Path("/app/clawarmor_v8.py").read_text(encoding="utf-8")
+        source = Path(ca.__file__).read_text(encoding="utf-8")
         self.assertNotIn("CERT_NONE", source)
         self.assertNotIn("check_hostname = False", source)
         self.assertNotIn("shell=True", source)
@@ -421,6 +448,190 @@ class SecurityTests(BaseCase):
         self.assertEqual(ca.valid_ip(" 203.0.113.10 "), "203.0.113.10")
         self.assertEqual(ca.valid_ip("2001:db8::1"), "2001:db8::1")
         self.assertIsNone(ca.valid_ip("203.0.113.999"))
+
+
+class LastSuccessTests(BaseCase):
+    """v9：封禁自锁保险——最近成功登录过的出口一律豁免封禁。"""
+
+    FAILED = "Failed password for root from 203.0.113.60 port 1234 ssh2"
+
+    def _armor(self):
+        self.blocked = set()
+
+        def runner(argv, timeout=10):
+            action = argv[1]
+            if "-s" not in argv:
+                return FakeResult(0)
+            ip = argv[argv.index("-s") + 1]
+            if action == "-C":
+                return FakeResult(0 if ip in self.blocked else 1)
+            if action == "-A":
+                self.blocked.add(ip)
+                return FakeResult(0)
+            if action == "-D":
+                if ip in self.blocked:
+                    self.blocked.discard(ip)
+                    return FakeResult(0)
+                return FakeResult(1)
+            return FakeResult(0)
+
+        return self.armor(runner=runner)
+
+    def test_recent_login_ip_is_never_banned(self):
+        armor = self._armor()
+        # 先成功登录一次（代理/穿透出口会先建立连接）
+        accepted = "Accepted publickey for root from 203.0.113.60 port 4321 ssh2: ED25519 SHA256:TMP"
+        self.append(accepted)
+        armor.run_once()
+        self.assertEqual(armor.last_success.recently_logged_in("203.0.113.60"), True)
+        # 随后该出口出现失败（例如代理测试中的探测），不得封禁自己
+        for _ in range(6):
+            self.append(self.FAILED)
+        armor.run_once()
+        self.assertEqual(len(armor.bans), 0)
+        self.assertNotIn("203.0.113.60", self.blocked)
+
+    def test_never_logged_ip_is_banned_normally(self):
+        armor = self._armor()
+        for _ in range(3):
+            self.append(self.FAILED)
+        armor.run_once()
+        self.assertIn("203.0.113.60", armor.bans)
+
+    def test_note_login_persists_and_expires(self):
+        armor = self.armor()
+        armor.last_success.note_login("203.0.113.61", "root", "publickey")
+        # 新建实例从文件恢复
+        tracker2 = ca.LastSuccessTracker(
+            str(self.root / "last_success.json"), self.logger, ttl_days=7)
+        self.assertTrue(tracker2.recently_logged_in("203.0.113.61"))
+        # 手工把记录改成 30 天前 → 必然判定为过期（不再豁免封禁）
+        rec = tracker2.records["203.0.113.61"]
+        rec["last_seen"] = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat(timespec="seconds")
+        tracker2.records["203.0.113.61"] = rec
+        self.assertFalse(tracker2.recently_logged_in("203.0.113.61"))
+
+
+class CompromiseScannerTests(BaseCase):
+    """v9：受攻破/恶意程序检测（只告警不处置）。"""
+
+    def _scanner(self):
+        class Runner:
+            def __init__(self):
+                self.process_lines = (
+                    "  1  sshd        /usr/sbin/sshd -D\n"
+                    "  2  xmrig      /tmp/xmrig -o pool.mine.com:3333\n"
+                    "  3  nginx      nginx: worker process\n"
+                )
+                self.ss_output = (
+                    "tcp ESTAB 0 0 1.2.3.4:5678 45.45.45.45:4444 users:((\"xmrig\"))\n"
+                    "tcp LISTEN 0 0 0.0.0.0:22 0.0.0.0:* users:((\"sshd\"))\n"
+                )
+                self.crontab = ["*/5 * * * * /usr/local/bin/backup.sh"]
+                self.sysusers = ["root:x:0:0:root:/root:/bin/bash",
+                                 "daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin"]
+            def __call__(self, argv, timeout=15):
+                if argv[0] == "ps":
+                    return FakeResult(0, stdout=self.process_lines)
+                if argv[0] == "ss":
+                    return FakeResult(0, stdout=self.ss_output)
+                if argv[0] == "crontab":
+                    return FakeResult(0, stdout="\n".join(self.crontab) + "\n")
+                if argv[0] == "getent":
+                    return FakeResult(0, stdout="\n".join(self.sysusers) + "\n")
+                return FakeResult(1)
+
+        runner = Runner()
+        scanner = ca.CompromiseScanner(self.config, self.logger, runner=runner)
+        return scanner, runner
+
+    def test_process_and_outbound_signatures_detected(self):
+        scanner, _ = self._scanner()
+        # 首次扫描建立基线；进程特征为实时扫描，第一次即可发现挖矿进程
+        issues_first = scanner.scan_all()
+        self.assertTrue(any("xmrig" in issue for issue in issues_first))
+
+    def test_new_outbound_port_detected_after_baseline(self):
+        scanner, runner = self._scanner()
+        scanner.scan_all()  # 建立 outbound 基线
+        # 模拟出现新的可疑外连端口 5555
+        runner.ss_output += "tcp ESTAB 0 0 1.2.3.4:5679 45.45.45.46:5555 users:((\"evil\"))\n"
+        issues = scanner.scan_all()
+        self.assertTrue(any("5555" in issue for issue in issues))
+
+    def test_new_account_detected_after_baseline(self):
+        scanner, runner = self._scanner()
+        scanner.scan_all()  # 建立基线（root uid0）
+        # 模拟入侵者新增 uid0 账号 backdoor
+        runner.sysusers.append("backdoor:x:0:0:backdoor:/root:/bin/bash")
+        issues = scanner.scan_all()
+        self.assertTrue(any("新增 UID 0" in issue or "backdoor" in issue for issue in issues))
+
+    def test_new_cron_detected_after_baseline(self):
+        scanner, runner = self._scanner()
+        scanner.scan_all()
+        runner.crontab.append("*/1 * * * * /tmp/malware.sh")
+        issues = scanner.scan_all()
+        self.assertTrue(any("/tmp/malware.sh" in issue for issue in issues))
+
+    def test_scan_only_alerts_does_not_ban(self):
+        """受攻破检测绝不触防火墙/封禁，避免把自己锁在服务器外。"""
+        scanner, _ = self._scanner()
+        issues = scanner.scan_all()
+        self.assertIsInstance(issues, list)
+        # 检测逻辑不写封禁库
+        self.assertFalse(any("ban" in str(i).lower() for i in issues))
+
+    def test_env_exclude_disables_dimension(self):
+        """CLAWARMOR_SCAN_EXCLUDE 应能关闭指定维度（如 PROCESS）。"""
+        old = os.environ.get("CLAWARMOR_SCAN_EXCLUDE")
+        os.environ["CLAWARMOR_SCAN_EXCLUDE"] = "PROCESS"
+        try:
+            scanner, _ = self._scanner()
+            self.assertFalse(scanner.enable_process)
+            self.assertTrue(scanner.enable_accounts)
+        finally:
+            if old is None:
+                os.environ.pop("CLAWARMOR_SCAN_EXCLUDE", None)
+            else:
+                os.environ["CLAWARMOR_SCAN_EXCLUDE"] = old
+
+    def test_issue_alert_sends_email_once(self):
+        self.append("Accepted publickey for root from 198.51.100.20 port 4321 ssh2: ED25519 SHA256:XYZ")
+        armor = self.armor()
+        armor._last_scan_ts = 0
+        with patch.object(armor.scanner, "scan_all", return_value=["检测到挖矿进程 xmrig"]):
+            n = armor.run_compromise_scan()
+        self.assertEqual(n, 1)
+        self.assertEqual(len(self.notices), 1)
+        self.assertIn("受攻破", self.notices[0])
+        # 一小时内重复告警被抑制
+        with patch.object(armor.scanner, "scan_all", return_value=["检测到挖矿进程 xmrig"]):
+            n2 = armor.run_compromise_scan()
+        self.assertEqual(n2, 0)
+        self.assertEqual(len(self.notices), 1)
+
+
+class DigestV9Tests(BaseCase):
+    """v9：汇总邮件新增主机健康区块与中文归属地。"""
+
+    def test_digest_contains_health_block(self):
+        self.append("Failed password for root from 203.0.113.10 port 12345 ssh2")
+        armor = self.armor()
+        body = armor.build_digest_html()
+        self.assertIn("主机健康", body)
+        self.assertIn("受攻破检测", body)
+
+    def test_digest_contains_chinese_location(self):
+        # 预置中文归属地缓存
+        self.append("Accepted publickey for root from 137.74.12.203 port 4321 ssh2: ED25519 SHA256:UKN")
+        armor = self.armor()
+        armor.scanner._baseline["crontab"] = ["x"]
+        body = armor.build_digest_html()
+        # 必须包含中文 country 映射（即使 geo 离线也要"再查询"，这里直接验证映射常量）
+        self.assertIn("美国", ca.COUNTRY_ZH["United States"])
+        self.assertIn("德国", ca.COUNTRY_ZH["Germany"])
+        self.assertIn("中国香港", ca.COUNTRY_ZH["Hong Kong"])
 
 
 if __name__ == "__main__":

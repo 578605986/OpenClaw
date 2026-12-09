@@ -1,18 +1,27 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-ClawArmor v8.0 - 增量取证与可信出口感知版
+ClawArmor v9.0.0 - 增量取证 + 可信出口感知 + 主机受攻破检测
 
-相对 v7 的核心修复：
-1. 增量日志读取：按 inode + offset 只读新增行，杜绝同一条失败记录被反复计数。
-2. 可信出口白名单：支持 IP/CIDR 文件，内网穿透出口变动不再误报、误封。
-3. 成功登录感知：陌生 IP 成功登录只告警不自动封禁，避免把自己锁在外面。
-4. 专用防火墙链：CLAWARMOR / CLAWARMOR6，禁止重复规则，不污染 INPUT 主链。
-5. 持久化地理位置缓存 + 速率限制，禁用 SSL 验证的行为已彻底移除。
-6. 所有状态写入原子化、权限 0600，配置可全部通过环境变量覆盖。
+相对 v8 的核心增强：
+1. 主机受攻破/恶意程序检测（CompromiseScanner）：账号/密钥/UID0/计划任务/
+   systemd timer/关键文件哈希的基线比对 + 恶意进程特征扫描 + 高危外连检测，
+   发现异动立即发独立告警邮件；只告警不自动封禁，绝不把自己锁在服务器外。
+2. 封禁自锁保险（LastSuccessTracker）：最近 7 天内成功登录过的出口 IP 自动
+   豁免封禁，即使忘记配白名单也不会把自己封死在服务器外（代理/VPN 动态 IP 适用）。
+3. 归属地中文化：ip-api 请求 lang=zh-CN；回退源英文结果经内置国家映射转中文。
+4. 汇总邮件新增「主机健康」区块与中文归属地展示。
+
+引用 v8 特性：
+- 增量日志读取：按 inode + offset 只读新增行，杜绝同一条失败记录被反复计数。
+- 可信出口白名单：支持 IP/CIDR 文件，内网穿透出口变动不再误报、误封。
+- 成功登录感知：陌生 IP 成功登录只告警不自动封禁，避免把自己锁在外面。
+- 专用防火墙链：CLAWARMOR / CLAWARMOR6，去除重复规则，不污染 INPUT 主链。
+- 持久化地理位置缓存 + 限速并保持 TLS 校验；状态写入原子化、权限 0600。
+- 按密钥指纹信任：已知密钥从任意出口登录静默，动态出口 IP 不再误报。
 
 Author: 小灵通
-Version: 8.0.0
+Version: 9.0.0
 """
 
 from __future__ import annotations
@@ -26,6 +35,7 @@ import os
 import re
 import signal
 import smtplib
+import socket
 import ssl
 import stat
 import subprocess
@@ -47,13 +57,53 @@ try:
 except ImportError:  # 邮件加密为可选项，缺失时仅禁用邮件通知
     Fernet = None  # type: ignore
 
-__version__ = "8.4.1"
+__version__ = "9.0.0"
 
 LOCAL_NETWORKS = (
     "127.0.0.0/8", "::1/128",
     "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
     "169.254.0.0/16", "fe80::/10",
 )
+
+# 英文国家/地区名 → 中文（回退源 ipwho/ipapi 返回英文，这里统一转中文展示）
+COUNTRY_ZH = {
+    "United States": "美国", "USA": "美国", "US": "美国",
+    "China": "中国", "CN": "中国", "Hong Kong": "中国香港", "Macao": "中国澳门", "Taiwan": "中国台湾",
+    # ip-api 中文源直接返回的中文名也要归一
+    "台湾": "中国台湾", "香港": "中国香港", "澳门": "中国澳门",
+    "Japan": "日本", "South Korea": "韩国", "Korea": "韩国", "Republic of Korea": "韩国",
+    "Singapore": "新加坡", "Malaysia": "马来西亚", "Thailand": "泰国", "Vietnam": "越南",
+    "Philippines": "菲律宾", "Indonesia": "印度尼西亚", "India": "印度", "Pakistan": "巴基斯坦",
+    "Sri Lanka": "斯里兰卡", "Bangladesh": "孟加拉国", "Nepal": "尼泊尔", "Myanmar": "缅甸",
+    "Cambodia": "柬埔寨", "Laos": "老挝", "Mongolia": "蒙古国", "Kazakhstan": "哈萨克斯坦",
+    "Uzbekistan": "乌兹别克斯坦", "Afghanistan": "阿富汗", "Iran": "伊朗", "Iran, Islamic Republic Of": "伊朗",
+    "Iraq": "伊拉克", "Saudi Arabia": "沙特阿拉伯", "United Arab Emirates": "阿联酋", "UAE": "阿联酋",
+    "Qatar": "卡塔尔", "Kuwait": "科威特", "Turkey": "土耳其", "Israel": "以色列",
+    "Jordan": "约旦", "Syria": "叙利亚", "Lebanon": "黎巴嫩", "Oman": "阿曼", "Yemen": "也门",
+    "Germany": "德国", "France": "法国", "United Kingdom": "英国", "UK": "英国",
+    "Netherlands": "荷兰", "Belgium": "比利时", "Switzerland": "瑞士", "Austria": "奥地利",
+    "Italy": "意大利", "Spain": "西班牙", "Portugal": "葡萄牙", "Ireland": "爱尔兰",
+    "Sweden": "瑞典", "Norway": "挪威", "Denmark": "丹麦", "Finland": "芬兰", "Iceland": "冰岛",
+    "Poland": "波兰", "Czech Republic": "捷克", "Czechia": "捷克", "Slovakia": "斯洛伐克",
+    "Hungary": "匈牙利", "Romania": "罗马尼亚", "Bulgaria": "保加利亚", "Greece": "希腊",
+    "Ukraine": "乌克兰", "Russia": "俄罗斯", "Russian Federation": "俄罗斯", "Belarus": "白俄罗斯",
+    "Lithuania": "立陶宛", "Latvia": "拉脱维亚", "Estonia": "爱沙尼亚", "Moldova": "摩尔多瓦",
+    "Croatia": "克罗地亚", "Serbia": "塞尔维亚", "Slovenia": "斯洛文尼亚", "Bosnia and Herzegovina": "波黑",
+    "Albania": "阿尔巴尼亚", "North Macedonia": "北马其顿", "Montenegro": "黑山",
+    "Luxembourg": "卢森堡", "Monaco": "摩纳哥", "Cyprus": "塞浦路斯", "Malta": "马耳他",
+    "Australia": "澳大利亚", "New Zealand": "新西兰",
+    "Canada": "加拿大", "Mexico": "墨西哥", "Brazil": "巴西", "Argentina": "阿根廷",
+    "Chile": "智利", "Peru": "秘鲁", "Colombia": "哥伦比亚", "Venezuela": "委内瑞拉",
+    "Uruguay": "乌拉圭", "Paraguay": "巴拉圭", "Ecuador": "厄瓜多尔", "Bolivia": "玻利维亚",
+    "Costa Rica": "哥斯达黎加", "Panama": "巴拿马", "Cuba": "古巴", "Jamaica": "牙买加",
+    "Egypt": "埃及", "Nigeria": "尼日利亚", "South Africa": "南非", "Kenya": "肯尼亚",
+    "Ethiopia": "埃塞俄比亚", "Ghana": "加纳", "Morocco": "摩洛哥", "Algeria": "阿尔及利亚",
+    "Tunisia": "突尼斯", "Libya": "利比亚", "Sudan": "苏丹", "Tanzania": "坦桑尼亚",
+    "Uganda": "乌干达", "Mozambique": "莫桑比克", "Angola": "安哥拉", "Zimbabwe": "津巴布韦",
+    "Cameroon": "喀麦隆", "Ivory Coast": "科特迪瓦", "Cote d'Ivoire": "科特迪瓦",
+    "Senegal": "塞内加尔", "Somalia": "索马里",
+    "Netherlands Antilles": "荷属安的列斯", "Seychelles": "塞舌尔", "Mauritius": "毛里求斯",
+}
 
 # 单行日志正则：同时覆盖 IPv4 与 IPv6，且限制长度防止 ReDoS
 IP_PATTERN = r"(?P<ip>(?:[0-9]{1,3}\.){3}[0-9]{1,3}|[0-9A-Fa-f:]{2,45})"
@@ -142,6 +192,8 @@ class SecurityConfig:
     server_name: str = os.environ.get("CLAWARMOR_SERVER_NAME", "Server-1")
     email_enabled: bool = os.environ.get("CLAWARMOR_EMAIL_ENABLED", "0") == "1"
     dry_run: bool = os.environ.get("CLAWARMOR_DRY_RUN", "0") == "1"
+    # v9：受攻破检测扫描间隔（秒），默认每 10 分钟；每次扫描做基线比对与特征检测
+    scan_interval: int = int(os.environ.get("CLAWARMOR_SCAN_INTERVAL", "600"))
 
     def __post_init__(self) -> None:
         if self.ban_threshold < 1:
@@ -496,7 +548,8 @@ class GeoLocationService:
     TTL = 7 * 86400         # 成功结果缓存 7 天
 
     PROVIDERS = (
-        ("ip-api", "http://ip-api.com/json/{ip}?fields=status,country,regionName,city,isp"),
+        # 主源 ip-api 直接请求中文（lang=zh-CN），同时返回国家代码用于回退翻译
+        ("ip-api", "http://ip-api.com/json/{ip}?fields=status,country,countryCode,regionName,city,isp&lang=zh-CN"),
         ("ipwho", "https://ipwho.is/{ip}"),
         ("ipapi", "https://ipapi.co/{ip}/json/"),
     )
@@ -513,6 +566,14 @@ class GeoLocationService:
                 "CLAWARMOR_GEO_INTERVAL", self.MIN_INTERVAL)))
         except ValueError:
             self.min_interval = self.MIN_INTERVAL
+
+    @staticmethod
+    def _zh_country(name: Any) -> str:
+        """尽量把英文国家名转成中文；映射不到的保留原文。"""
+        text = str(name or "").strip()
+        if not text or text == "-":
+            return "-"
+        return COUNTRY_ZH.get(text, text)
 
     @staticmethod
     def _parse(source: str, data: Dict[str, Any]) -> Optional[Dict[str, str]]:
@@ -541,7 +602,7 @@ class GeoLocationService:
             city = data.get("city") or "-"
             isp = data.get("org") or "-"
         return {
-            "country": str(country),
+            "country": GeoLocationService._zh_country(country),
             "region": str(region),
             "city": str(city),
             "isp": str(isp)[:60],
@@ -599,6 +660,448 @@ class GeoLocationService:
         except OSError as exc:
             self.logger.error(f"写入地理缓存失败: {exc}")
         return result or {}
+
+
+class LastSuccessTracker:
+    """最近成功登录出口记录——封禁「自锁保险」。
+
+    场景：内网穿透/代理软件测试导致出口 IP 随时变化，即使忘记把当前出口加入
+    trusted_ips，只要该 IP 在最近 N 天内成功登录过，就视为本人出口予以豁免，
+    绝不允许把自己封死在服务器外。仅用于封禁前豁免；告警与日志照常记录。
+    """
+
+    FILE_VERSION = 1
+
+    def __init__(self, path: str, logger: SecureLogger,
+                 ttl_days: int = 7, max_entries: int = 200) -> None:
+        self.path = path
+        self.logger = logger
+        self.ttl = timedelta(days=max(1, ttl_days))
+        self.max_entries = max(50, max_entries)
+        raw = load_json(path, {})
+        if not isinstance(raw, dict):
+            raw = {}
+        self.records: Dict[str, dict] = raw.get("records", {}) if isinstance(raw, dict) else {}
+        for key in list(self.records):
+            stamp = parse_time(str(self.records[key].get("last_seen", "")))
+            if stamp is None or utc_now() - stamp > self.ttl:
+                self.records.pop(key, None)
+
+    def note_login(self, ip: str, user: str = "", method: str = "") -> None:
+        normalized = valid_ip(ip)
+        if normalized is None:
+            return
+        now = utc_now()
+        record = self.records.get(normalized, {})
+        record["last_seen"] = iso(now)
+        record["user"] = user or record.get("user", "")
+        record["method"] = method or record.get("method", "")
+        self.records[normalized] = record
+        # 上限保护：超出时丢弃最久未见的条目
+        if len(self.records) > self.max_entries:
+            for key in sorted(self.records, key=lambda k: str(self.records[k].get("last_seen", ""))):
+                if len(self.records) <= self.max_entries:
+                    break
+                self.records.pop(key, None)
+        try:
+            atomic_write_json(
+                self.path,
+                {"version": self.FILE_VERSION, "records": self.records})
+        except OSError as exc:
+            self.logger.error(f"写入最近登录记录失败: {exc}")
+
+    def recently_logged_in(self, ip: str) -> bool:
+        normalized = valid_ip(ip)
+        if normalized is None:
+            return True  # fail-safe：无法解析的地址不封
+        record = self.records.get(normalized)
+        if record is None:
+            return False
+        stamp = parse_time(str(record.get("last_seen", "")))
+        return stamp is not None and utc_now() - stamp <= self.ttl
+
+    def as_dict(self) -> Dict[str, dict]:
+        return {ip: dict(rec) for ip, rec in self.records.items()}
+
+
+class CompromiseScanner:
+    """主机受攻破/恶意程序检测（只告警，不自动封禁任何东西）。
+
+    检测维度（全部只读，均为基线比对 + 特征匹配）：
+    - account: /etc/passwd UID 0 账号、新增用户名、可登录 shell 用户异动
+    - authorized_keys: /root/.ssh/authorized_keys 或全部 home 的 authorized_keys 增删
+    - cron: root crontab 与 /etc/cron.* 新增任务
+    - systemd_timer: /etc/systemd/system 下新增 *.timer / *.service
+    - malicious_process: 已知挖矿/反弹 shell 进程名与命令行特征
+    - suspicious_binary: /tmp、/var/tmp、/dev/shm 下新增可执行文件
+    - file_integrity: 关键系统文件 sha256 基线比对（缺失/被改）
+    - outbound: 高危外连端口（如 3333/4444/5555/6666 与挖矿矿池端口）
+    异常读取失败视为「暂不可用」，不误报；只做快照式检测，不做自动修复。
+    """
+
+    FILE_VERSION = 1
+
+    # 进程名/命令行恶意特征（小写子串）
+    PROCESS_SIGNATURES = (
+        "xmrig", "minergate", "kdevtmpfsi", "kinsing", "watchdogs", "kerberods",
+        "cryptonight", "kworkerds", "kthreaddi", "xmr", "monero", "minerd",
+        "ccminer", "cpuminer", "ethminer", "nheqminer", "nanopool", "donate",
+        "wallet", "netcat", "nc -e", "ncat", "socat", "bash -i", "sh -i",
+        "python -c", "perl -e", "rbash", "php -r", "wget http", "curl http",
+        "/dev/tcp/", "mkfifo", "msfconsole", "mimikatz", "keylogger", "bindshell",
+    )
+    # 高危可疑外连端口（常见反向/正向 shell 与矿池）
+    SUSPICIOUS_PORTS = (4444, 5555, 6666, 6667, 7777, 8888, 9999, 31337, 3333, 4445)
+    MINER_PORTS = (3333, 4444, 5555, 7777, 14444, 3333 + 1)
+    # 默认关键文件完整性基线
+    KEY_FILES = (
+        "/etc/passwd", "/etc/ssh/sshd_config",
+        "/etc/ssh/sshd_config.d/99-hardening.conf",
+        "/etc/sudoers", "/root/.ssh/authorized_keys",
+        "/etc/crontab", "/etc/hosts",
+    )
+
+    def __init__(self, config: SecurityConfig, logger: SecureLogger,
+                 runner: Optional[Callable[..., subprocess.CompletedProcess]] = None) -> None:
+        self.config = config
+        self.logger = logger
+        self.runner = runner or self._system_runner
+        self.state_file = os.path.join(
+            os.path.dirname(config.state_file) or ".", "v9_compromise.json")
+        self.state = load_json(self.state_file, {})
+        if not isinstance(self.state, dict):
+            self.state = {}
+        self._baseline = self.state.get("baseline", {})
+        self._last_alert = self.state.get("last_alert", {})
+        self._env_override()
+
+    def _env_override(self) -> None:
+        """允许通过环境变量覆盖检测项开关（便于收紧/放宽）。"""
+        def flag(name: str, default: bool) -> bool:
+            value = os.environ.get(name, "1" if default else "0")
+            return value == "1"
+        self.enable_accounts = flag("CLAWARMOR_SCAN_ACCOUNTS", True)
+        self.enable_keys = flag("CLAWARMOR_SCAN_KEYS", True)
+        self.enable_cron = flag("CLAWARMOR_SCAN_CRON", True)
+        self.enable_timers = flag("CLAWARMOR_SCAN_TIMERS", True)
+        self.enable_process = flag("CLAWARMOR_SCAN_PROCESS", True)
+        self.enable_binaries = flag("CLAWARMOR_SCAN_BINARIES", True)
+        self.enable_files = flag("CLAWARMOR_SCAN_FILES", True)
+        self.enable_outbound = flag("CLAWARMOR_SCAN_OUTBOUND", True)
+        # 显式排除：如 CLAWARMOR_SCAN_EXCLUDE="PROCESS BINARIES"（大小写不敏感）
+        excluded = {token.strip().upper() for token in
+                    os.environ.get("CLAWARMOR_SCAN_EXCLUDE", "").split() if token.strip()}
+        if "ACCOUNTS" in excluded:
+            self.enable_accounts = False
+        if "KEYS" in excluded:
+            self.enable_keys = False
+        if "CRON" in excluded:
+            self.enable_cron = False
+        if "TIMERS" in excluded:
+            self.enable_timers = False
+        if "PROCESS" in excluded:
+            self.enable_process = False
+        if "BINARIES" in excluded:
+            self.enable_binaries = False
+        if "FILES" in excluded:
+            self.enable_files = False
+        if "OUTBOUND" in excluded:
+            self.enable_outbound = False
+
+    @staticmethod
+    def _system_runner(argv: List[str], timeout: int = 15) -> subprocess.CompletedProcess:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
+
+    def _run(self, argv: List[str], timeout: int = 15) -> Optional[str]:
+        """执行只读命令；失败返回 None（不误报）。
+
+        命令不存在（如精简容器缺 ps/ss）属环境限制，仅记录一次 info 级提示，
+        不刷 error 日志——避免监控循环每轮都打大量噪音。
+        """
+        try:
+            result = self.runner(argv, timeout)
+        except FileNotFoundError:
+            return None
+        except Exception as exc:  # noqa: BLE001
+            self.logger.error(f"扫描命令失败 {' '.join(argv)}: {exc}")
+            return None
+        if int(getattr(result, "returncode", 1)) != 0:
+            return None
+        return str(getattr(result, "stdout", "") or "")
+
+    def _baseline_path(self, key: str) -> str:
+        return str(self._baseline.get(key, ""))
+
+    # ---------- 各维度检测 ----------
+
+    def scan_accounts(self) -> List[str]:
+        issues: List[str] = []
+        text = self._run(["getent", "passwd"])
+        if text is None:
+            return issues
+        current_uids: Dict[str, str] = {}
+        current_names: Set[str] = set()
+        for line in text.splitlines():
+            parts = line.split(":")
+            if len(parts) >= 4:
+                # passwd 格式: name:password:UID:GID:comment:home:shell —— UID 在 parts[2]
+                user, uid = parts[0], parts[2]
+                current_names.add(user)
+                if uid == "0":
+                    current_uids[user] = "uid0"
+        key = "uid0_users"
+        baseline = set(self._baseline.get(key, []))
+        if not baseline:
+            self._baseline[key] = sorted(current_uids)
+            return issues
+        # 新增/减少 UID 0 账号都是高危
+        added = current_uids.keys() - baseline
+        removed = baseline - current_uids.keys()
+        for user in sorted(added):
+            issues.append(f"新增 UID 0 特权账号: {user}")
+        for user in sorted(removed):
+            issues.append(f"UID 0 特权账号消失（可能被删或改名）: {user}")
+        # 新增用户名（非系统性变化时提示）
+        baseline_names = set(self._baseline.get("user_names", []))
+        if baseline_names and current_names - baseline_names:
+            for user in sorted(current_names - baseline_names):
+                issues.append(f"新增系统用户: {user}")
+        self._baseline[key] = sorted(current_uids)
+        self._baseline["user_names"] = sorted(current_names)
+        return issues
+
+    def scan_authorized_keys(self) -> List[str]:
+        issues: List[str] = []
+        paths: List[str] = ["/root/.ssh/authorized_keys"]
+        text = self._run(["getent", "passwd"])
+        if text:
+            for line in text.splitlines():
+                parts = line.split(":")
+                if len(parts) >= 7 and parts[6] and parts[6] != "/bin/false" and parts[6] != "/usr/sbin/nologin":
+                    home = parts[5]
+                    if home and home != "/" and home != "/root":
+                        paths.append(os.path.join(home, ".ssh", "authorized_keys"))
+        hashes: Dict[str, str] = {}
+        for path in paths:
+            try:
+                with open(path, "rb") as fh:
+                    data = fh.read()
+            except OSError:
+                continue
+            hashes[path] = hashlib.sha256(data).hexdigest() if data else ""
+        key = "authorized_keys"
+        baseline = self._baseline.get(key, {})
+        if not baseline:
+            self._baseline[key] = hashes
+            return issues
+        for path, digest in hashes.items():
+            old = baseline.get(path)
+            if old is None:
+                issues.append(f"新增 authorized_keys 文件: {path}")
+            elif old != digest:
+                issues.append(f"authorized_keys 发生变化（可能被植入新密钥）: {path}")
+        # 文件被删除
+        for path in baseline.keys() - hashes.keys():
+            issues.append(f"authorized_keys 被删除: {path}")
+        self._baseline[key] = hashes
+        return issues
+
+    def scan_cron(self) -> List[str]:
+        issues: List[str] = []
+        crontab = self._run(["crontab", "-l"], timeout=10)
+        current = crontab.splitlines() if crontab is not None else []
+        key = "crontab"
+        baseline = self._baseline.get(key, [])
+        if not baseline:
+            self._baseline[key] = current
+        elif sorted(baseline) != sorted(current):
+            for line in current:
+                if line not in baseline:
+                    issues.append(f"root crontab 新增任务: {line}")
+            for line in baseline:
+                if line not in current:
+                    issues.append(f"root crontab 任务被移除: {line}")
+            self._baseline[key] = current
+        # /etc/cron.* 下脚本新增
+        cron_dirs = ("/etc/cron.d", "/etc/cron.daily", "/etc/cron.hourly",
+                    "/etc/cron.weekly", "/etc/cron.monthly")
+        for directory in cron_dirs:
+            try:
+                names = sorted(os.listdir(directory))
+            except OSError:
+                continue
+            key = f"crondir:{directory}"
+            baseline = set(self._baseline.get(key, []))
+            if not baseline:
+                self._baseline[key] = names
+            else:
+                for name in names:
+                    if name not in baseline:
+                        issues.append(f"{directory} 新增计划任务脚本: {name}")
+                self._baseline[key] = names
+        return issues
+
+    def scan_systemd_timers(self) -> List[str]:
+        issues: List[str] = []
+        for directory in ("/etc/systemd/system",):
+            try:
+                names = sorted(os.listdir(directory))
+            except OSError:
+                continue
+            timers = [n for n in names if n.endswith(".timer") or n.endswith(".service")]
+            key = "systemd:files"
+            baseline = set(self._baseline.get(key, []))
+            if not baseline:
+                self._baseline[key] = timers
+            else:
+                for name in timers:
+                    if name not in baseline:
+                        issues.append(f"新增 systemd 单元: {name}")
+                self._baseline[key] = timers
+        return issues
+
+    def scan_processes(self) -> List[str]:
+        issues: List[str] = []
+        text = self._run(["ps", "-eo", "pid,comm,args", "--no-headers"], timeout=10)
+        if text is None:
+            return issues
+        lower = text.lower()
+        for signature in self.PROCESS_SIGNATURES:
+            if signature in lower:
+                # 精确到具体行，减少误报
+                for line in text.splitlines():
+                    if signature in line.lower():
+                        issues.append(f"可疑进程特征 '{signature}': {line.strip()[:160]}")
+                        break
+        return issues
+
+    def scan_suspicious_binaries(self) -> List[str]:
+        issues: List[str] = []
+        for directory in ("/tmp", "/var/tmp", "/dev/shm"):
+            try:
+                names = sorted(os.listdir(directory))
+            except OSError:
+                continue
+            executables = []
+            for name in names:
+                full = os.path.join(directory, name)
+                if os.path.isfile(full) and os.access(full, os.X_OK):
+                    executables.append(name)
+            key = f"executables:{directory}"
+            baseline = set(self._baseline.get(key, []))
+            if not baseline:
+                self._baseline[key] = executables
+            else:
+                for name in executables:
+                    if name not in baseline:
+                        issues.append(f"{directory} 新增可执行文件: {name}")
+                self._baseline[key] = executables
+        return issues
+
+    def scan_file_integrity(self) -> List[str]:
+        issues: List[str] = []
+        for path in self.KEY_FILES:
+            try:
+                with open(path, "rb") as fh:
+                    data = fh.read()
+            except OSError:
+                continue  # 文件不存在（如 ssd_config.d 子文件）不告警
+            digest = hashlib.sha256(data).hexdigest()
+            key = f"file:{path}"
+            baseline = self._baseline.get(key, "")
+            if not baseline:
+                self._baseline[key] = digest
+            elif baseline != digest:
+                issues.append(f"关键文件被修改: {path}")
+                self._baseline[key] = digest
+        return issues
+
+    def scan_outbound(self) -> List[str]:
+        issues: List[str] = []
+        text = self._run(["ss", "-tunp"], timeout=10)
+        if text is None:
+            text = self._run(["netstat", "-tunp"], timeout=10)
+        if text is None:
+            return issues
+        ports_seen: Set[int] = set()
+        for line in text.splitlines():
+            # 匹配行内所有端口（本地端口与对端端口都要看，只搜第一个会漏掉对端可疑端口）
+            for match in re.finditer(r":(\d{1,5})\b", line):
+                try:
+                    port = int(match.group(1))
+                except ValueError:
+                    continue
+                if port in self.SUSPICIOUS_PORTS or port in self.MINER_PORTS:
+                    ports_seen.add(port)
+        key = "outbound_ports"
+        baseline = set(self._baseline.get(key, []))
+        if not baseline:
+            self._baseline[key] = sorted(ports_seen)
+        else:
+            new_ports = ports_seen - baseline
+            if new_ports:
+                issues.append(f"检测到可疑外连端口: {', '.join(str(p) for p in sorted(new_ports))}")
+                self._baseline[key] = sorted(ports_seen | new_ports)
+        return issues
+
+    # ---------- 汇总与状态 ----------
+
+    def scan_all(self) -> List[str]:
+        """运行全部启用维度的检测，返回新增异常列表。"""
+        issues: List[str] = []
+        if self.enable_accounts:
+            issues += self.scan_accounts()
+        if self.enable_keys:
+            issues += self.scan_authorized_keys()
+        if self.enable_cron:
+            issues += self.scan_cron()
+        if self.enable_timers:
+            issues += self.scan_systemd_timers()
+        if self.enable_process:
+            issues += self.scan_processes()
+        if self.enable_binaries:
+            issues += self.scan_suspicious_binaries()
+        if self.enable_files:
+            issues += self.scan_file_integrity()
+        if self.enable_outbound:
+            issues += self.scan_outbound()
+        self._persist()
+        return issues
+
+    def _persist(self) -> None:
+        self.state["baseline"] = self._baseline
+        self.state["last_alert"] = self._last_alert
+        try:
+            atomic_write_json(self.state_file, self.state)
+        except OSError as exc:
+            self.logger.error(f"写入受攻破检测状态失败: {exc}")
+
+    def should_alert(self, issue_key: str, cooldown: int = 3600) -> bool:
+        previous = float(self._last_alert.get(issue_key, 0))
+        if time.time() - previous >= cooldown:
+            self._last_alert[issue_key] = time.time()
+            return True
+        return False
+
+    def reset_baseline(self) -> None:
+        """重新建立全部基线（用于安装后确认当前状态为「干净」时）。"""
+        self._baseline = {}
+        self.scan_all()
+        self.logger.info("受攻破检测基线已重建")
+
+    def health_report(self) -> Dict[str, Any]:
+        """供汇总邮件展示的主机健康快照。"""
+        accounts = self._baseline.get("uid0_users", [])
+        keys = sum(1 for v in self._baseline.get("authorized_keys", {}).values() if v)
+        cron_lines = len(self._baseline.get("crontab", []))
+        files_checked = sum(1 for k in self._baseline if k.startswith("file:"))
+        return {
+            "uid0": accounts,
+            "key_files": keys,
+            "cron_lines": cron_lines,
+            "files_checked": files_checked,
+            "last_scan": iso(utc_now()),
+        }
 
 
 class SecureConfigManager:
@@ -700,7 +1203,8 @@ class ClawArmorV8:
                  logger: Optional[SecureLogger] = None,
                  firewall: Optional[FirewallManager] = None,
                  geo: Optional[GeoLocationService] = None,
-                 notifier: Optional[Notifier] = None) -> None:
+                 notifier: Optional[Notifier] = None,
+                 scanner: Optional[CompromiseScanner] = None) -> None:
         self.config = config or SecurityConfig()
         self.logger = logger or SecureLogger(self.config.log_file, self.config.max_log_size)
         self.firewall = firewall or FirewallManager(
@@ -714,6 +1218,13 @@ class ClawArmorV8:
             self.logger,
         )
         self.known_keys = KnownKeys(self.config.key_file, self.logger)
+        # v9：最近成功登录出口记录（封禁自锁保险）
+        self.last_success = LastSuccessTracker(
+            os.path.join(os.path.dirname(self.config.state_file) or ".", "last_success.json"),
+            self.logger,
+        )
+        # v9：主机受攻破/恶意程序检测
+        self.scanner = scanner or CompromiseScanner(self.config, self.logger)
         self.bans: Dict[str, dict] = load_json(self.config.ban_db, {})
         # 违规计数独立持久化：解封后仍保留，用于递增封禁时长
         self.strikes_file = os.path.join(
@@ -722,6 +1233,7 @@ class ClawArmorV8:
         self.attempts: Dict[str, Deque[datetime]] = defaultdict(deque)
         self.events: Dict[str, datetime] = {}
         self._running = False
+        self._last_scan_ts = 0.0  # v9：受攻破扫描时间戳
 
     @staticmethod
     def parse_events(lines: Iterable[str]) -> List[SecurityEvent]:
@@ -762,7 +1274,11 @@ class ClawArmorV8:
         return False
 
     def handle_failed(self, event: SecurityEvent) -> None:
-        if self.trusted.is_trusted(event.ip) or event.ip in self.bans:
+        # v9 自锁保险：可信清单、已封禁、最近 7 天成功登录过的出口一律豁免封禁。
+        # 即使忘记配白名单，代理/VPN 动态出口也不会把自己封死在服务器外。
+        if (self.trusted.is_trusted(event.ip)
+                or event.ip in self.bans
+                or self.last_success.recently_logged_in(event.ip)):
             return
         now = utc_now()
         queue = self.attempts[event.ip]
@@ -832,6 +1348,8 @@ class ClawArmorV8:
         return released
 
     def handle_accepted(self, event: SecurityEvent) -> None:
+        # v9：把最近成功登录记录下来作为封禁豁免依据（代理出口自动免除误封）
+        self.last_success.note_login(event.ip, event.user, event.method)
         if self.trusted.is_trusted(event.ip):
             return
         # 已知密钥从任意出口登录均视为本人，彻底消除代理/VPN 动态 IP 误报
@@ -865,7 +1383,39 @@ class ClawArmorV8:
             elif event.kind == "accepted":
                 self.handle_accepted(event)
         self.expire_bans()
+        self.run_compromise_scan()  # v9：周期受攻破/恶意程序检测
         return len(events)
+
+    def run_compromise_scan(self) -> int:
+        """周期性运行受攻破检测；发现新增异动立即发独立告警邮件。
+
+        只告警不自动处置，绝不误封、不改配置、不杀进程——把决策留给运维。
+        """
+        now = time.time()
+        previous = float(getattr(self, "_last_scan_ts", 0))
+        if previous and now - previous < self.config.scan_interval:
+            return 0
+        self._last_scan_ts = now
+        issues = self.scanner.scan_all()
+        if not issues:
+            return 0
+        # 仅对 1 小时内未告警过的异常再次告警，避免反复轰炸
+        fresh = [issue for issue in issues
+                 if self.scanner.should_alert(f"issue:{issue}", cooldown=3600)]
+        if not fresh:
+            return len(issues)
+        location_hint = ""
+        self.logger.warning(f"受攻破扫描发现异常: {'; '.join(fresh)}")
+        self.notifier.notify(
+            "⚠️ 主机受攻破/恶意程序检测异常",
+            {
+                "发现时间": iso(utc_now()),
+                "异常项": "\n".join(f"• {item}" for item in fresh),
+                "处置指引": "请立即查看应急手册 EMERGENCY_RESPONSE.md；"
+                            "隔离网络→保全证据→确认是否本人操作→清除→加固→复核。",
+                "自动动作": "本工具只告警，未自动封禁/杀进程/改配置，系统按原状态继续运行。",
+            })
+        return len(fresh)
 
     def monitor_loop(self) -> None:
         self._running = True
@@ -1077,6 +1627,32 @@ class ClawArmorV8:
             f"<td style='padding:8px 0;border-bottom:1px solid #f1f2f6;text-align:right;'>{auth_badge(ip)}</td></tr>"
             for ip, count in top_accepted
         ) or "<tr><td colspan='3' style='padding:12px;color:#999;'>窗口内无成功登录</td></tr>"
+        # v9：主机健康快照区块（受攻破检测基线信息）
+        health = self.scanner.health_report()
+        health_users = "、".join(health.get("uid0", []) or ["-"])
+        v9_health_block = (
+            "<tr><td style='padding:16px 30px 6px;'>"
+            "<div class='text' style='font-size:16px;font-weight:bold;color:#2d3436;'>主机健康（受攻破检测）</div>"
+            "<div class='muted' style='font-size:11px;color:#8a94a0;padding-top:3px;'>"
+            "基线比对 + 特征扫描，仅告警不自动处置 · 最近扫描 "
+            f"{esc(health.get('last_scan', '-'))}</div>"
+            "<table role='presentation' width='100%' cellspacing='0' cellpadding='0' border='0' "
+            "style='margin-top:10px;border-collapse:collapse;'>"
+            "<tr bgcolor='#f1f2f6' style='color:#5f6b7a;font-size:11px;'>"
+            "<th align='left' style='padding:8px;'>监控项</th><th align='left' style='padding:8px;'>状态</th></tr>"
+            f"<tr><td style='padding:8px;border-bottom:1px solid #eee;font-size:12px;'>UID 0 特权账号</td>"
+            f"<td style='padding:8px;border-bottom:1px solid #eee;font-size:12px;color:#2d3436;'>{esc(health_users)}</td></tr>"
+            f"<tr><td style='padding:8px;border-bottom:1px solid #eee;font-size:12px;'>authorized_keys（含哈希基线）</td>"
+            f"<td style='padding:8px;border-bottom:1px solid #eee;font-size:12px;color:#0984e3;'>{health.get('key_files', 0)} 个已基线</td></tr>"
+            f"<tr><td style='padding:8px;border-bottom:1px solid #eee;font-size:12px;'>root crontab 任务行</td>"
+            f"<td style='padding:8px;border-bottom:1px solid #eee;font-size:12px;'>{health.get('cron_lines', 0)} 行</td></tr>"
+            f"<tr><td style='padding:8px;border-bottom:1px solid #eee;font-size:12px;'>关键文件完整性基线</td>"
+            f"<td style='padding:8px;border-bottom:1px solid #eee;font-size:12px;'>{health.get('files_checked', 0)} 个文件</td></tr>"
+            "</table>"
+            "<div class='muted' style='font-size:11px;color:#8a94a0;padding-top:6px;'>"
+            "异常时立即邮件告警；可疑进程特征/高危外连/新增系统用户均在检测范围内。"
+            "</div></td></tr>"
+        ) if self.config.email_enabled else ""
         # 用户明确保留密码登录（运维需要），因此不做「关闭密码认证」的建议，
         # 改为在保留密码登录前提下真正可执行的补偿措施。
         hardening_block = (
@@ -1172,6 +1748,7 @@ ClawArmor 安全汇总 · 24h 内 {esc(sum(hourly))} 次失败尝试 · {esc(len
   <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin-top:10px;border-collapse:collapse;">
   {accepted_rows}</table>
 </td></tr>
+{v9_health_block}
 {hardening_block}
 <tr><td style="padding:16px 30px;">
   <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" bgcolor="#fff8e1"
@@ -1207,6 +1784,9 @@ ClawArmor 安全汇总 · 24h 内 {esc(sum(hourly))} 次失败尝试 · {esc(len
         print(f"已封禁: {len(self.bans)}")
         print(f"已学习出口: {len(self.trusted.learned)}")
         print(f"已知密钥指纹: {len(self.known_keys.keys)}")
+        print(f"最近成功登录出口(自锁保险): {len(self.last_success.records)}")
+        print(f"受攻破检测: 启用，间隔 {self.config.scan_interval}s，"
+              f"基线项 {len(self.scanner._baseline or {})}")
         print(f"干跑模式: {self.config.dry_run}")
         print(f"邮件通知: {self.config.email_enabled}")
 
@@ -1216,7 +1796,8 @@ def build_parser() -> Any:
     parser = argparse.ArgumentParser(description=f"ClawArmor v{__version__}")
     parser.add_argument("command", choices=[
         "monitor", "once", "list", "ban", "unban", "trust", "trust-key", "key-init",
-        "diagnose", "digest", "init-offset", "reset-offset", "expire"])
+        "diagnose", "digest", "init-offset", "reset-offset", "expire",
+        "scan", "scan-reset"])
     parser.add_argument("ip", nargs="?", default="")
     parser.add_argument("note", nargs="?", default="")
     return parser
@@ -1280,6 +1861,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     elif command == "reset-offset":
         armor.reader.reset()
         print("日志读取偏移已重置（下次将回放全部历史日志，请谨慎）")
+    elif command == "scan":
+        issues = armor.scanner.scan_all()
+        print(f"受攻破检测完成，发现 {len(issues)} 项异常:")
+        for issue in issues:
+            print(f"  - {issue}")
+        if armor.config.email_enabled and issues:
+            armor.run_compromise_scan()
+    elif command == "scan-reset":
+        armor.scanner.reset_baseline()
+        print("受攻破检测基线已重置为当前状态（请确认系统当前是干净的）")
     return 0
 
 
