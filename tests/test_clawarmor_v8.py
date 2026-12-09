@@ -466,6 +466,53 @@ class GeoLocationTests(BaseCase):
         self.assertEqual(result["country"], "法国")
         self.assertEqual(len(calls), 1)  # 确认真的重新查询了
 
+    def test_v901_cn_country_en_city_cache_is_refreshed(self):
+        """v9.0.1 遗留缓存（国家已中文、城市仍英文）必须被识别并强制重查。"""
+        import time as _time
+        cache_file = str(self.root / "geo3.json")
+        # v9.0.1 服务写入的真实格式：country 已中文，city 仍是英文
+        old = {
+            "213.209.159.202": {"ts": _time.time() - 60, "country": "德国",
+                                "region": "Bayern", "city": "Augsburg", "isp": "Hetzner"}
+        }
+        with open(cache_file, "w", encoding="utf-8") as fh:
+            json.dump(old, fh)
+        calls = []
+        def opener(req, timeout=6, context=None):
+            calls.append(req.full_url)
+            return self._Resp({"status": "success", "country": "德国",
+                               "countryCode": "DE", "regionName": "Bayern",
+                               "city": "奥格斯堡", "isp": "Hetzner"})
+        svc = ca.GeoLocationService(cache_file, self.logger, opener=opener)
+        svc.min_interval = 0
+        result = svc.get("213.209.159.202")
+        self.assertEqual(result["country"], "德国")
+        self.assertEqual(result["city"], "奥格斯堡")
+        self.assertEqual(len(calls), 1)  # 确认真的重新查询了
+
+    def test_zh_city_refresh_keeps_zh_cache_untouched(self):
+        """国家与城市均已中文的 v9.0.2 缓存应命中 TTL，不触发重查。"""
+        import time as _time
+        cache_file = str(self.root / "geo4.json")
+        old = {
+            "213.209.159.202": {"ts": _time.time() - 60, "country": "德国",
+                                "region": "Bayern", "city": "奥格斯堡", "isp": "Hetzner"}
+        }
+        with open(cache_file, "w", encoding="utf-8") as fh:
+            json.dump(old, fh)
+        calls = []
+        def opener(req, timeout=6, context=None):
+            calls.append(req.full_url)
+            return self._Resp({"status": "success", "country": "德国",
+                               "countryCode": "DE", "regionName": "Bayern",
+                               "city": "奥格斯堡", "isp": "Hetzner"})
+        svc = ca.GeoLocationService(cache_file, self.logger, opener=opener)
+        svc.min_interval = 0
+        result = svc.get("213.209.159.202")
+        self.assertEqual(result["country"], "德国")
+        self.assertEqual(result["city"], "奥格斯堡")
+        self.assertEqual(len(calls), 0)  # 全中文缓存 → 不重查
+
 
 class SecurityTests(BaseCase):
     def test_no_tls_verification_bypass_in_source(self):
@@ -662,6 +709,32 @@ class DigestV9Tests(BaseCase):
         self.assertIn("美国", ca.COUNTRY_ZH["United States"])
         self.assertIn("德国", ca.COUNTRY_ZH["Germany"])
         self.assertIn("中国香港", ca.COUNTRY_ZH["Hong Kong"])
+
+    def test_digest_location_translates_v901_cached_english_city(self):
+        """v9.0.1 遗留磁盘缓存（country 中文、city 英文）在邮件中必须显示中文城市。"""
+        import json as _json
+        import time as _time
+        # 预写 v9.0.1 遗留格式缓存：德国/Augsburg、中国/Hohhot
+        legacy = {
+            "213.209.159.202": {"ts": _time.time() - 3600, "country": "德国",
+                                "region": "Bayern", "city": "Augsburg", "isp": "Hetzner"},
+            "110.17.131.215": {"ts": _time.time() - 3600, "country": "中国",
+                                "region": "Inner Mongolia", "city": "Hohhot", "isp": "CU"},
+        }
+        with open(self.config.geo_cache, "w", encoding="utf-8") as fh:
+            _json.dump(legacy, fh)
+        self.append("Failed password for root from 213.209.159.202 port 12345 ssh2")
+        self.append("Failed password for root from 110.17.131.215 port 12346 ssh2")
+        armor = self.armor()
+        # 模拟发信前补齐归属地失败（离线）：get() 不更新磁盘缓存，
+        # 以验证 location() 对 v9.0.1 遗留英文城市缓存的幂等转译
+        with patch.object(armor.geo, "get", return_value={}):
+            body = armor.build_digest_html()
+        # location() 幂等转译：不能出现英文城市
+        self.assertIn("德国 奥格斯堡", body)
+        self.assertIn("中国 呼和浩特", body)
+        self.assertNotIn("Augsburg", body)
+        self.assertNotIn("Hohhot", body)
 
 
 if __name__ == "__main__":

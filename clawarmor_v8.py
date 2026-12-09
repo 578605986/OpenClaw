@@ -57,7 +57,7 @@ try:
 except ImportError:  # 邮件加密为可选项，缺失时仅禁用邮件通知
     Fernet = None  # type: ignore
 
-__version__ = "9.0.2"
+__version__ = "9.0.3"
 
 LOCAL_NETWORKS = (
     "127.0.0.0/8", "::1/128",
@@ -696,14 +696,25 @@ class GeoLocationService:
         cached = self.cache.get(normalized)
         if cached:
             age = utc_now().timestamp() - float(cached.get("ts", 0))
-            # v9：旧缓存的国家名若为英文且映射表里有对应中文 → 判定为 v8 遗留旧格式，
-            # 忽略 7 天 TTL 强制重查一次，让升级后的归属地即时转为中文
+            # v9：旧缓存的国家或城市若是英文且映射表里有对应中文 → 判定为旧版本遗留格式
+            # （v8 全英文；v9.0.1 只有国家转中文、城市仍英文），忽略 7 天 TTL 强制重查一次
             country_value = str(cached.get("country", "") or "")
+            city_value = str(cached.get("city", "") or "")
             legacy_english = (
-                country_value not in ("-", "")
-                and country_value not in COUNTRY_ZH.values()
-                and COUNTRY_ZH.get(country_value) is not None
-            ) if not cached.get("failed") else False
+                not cached.get("failed")
+                and (
+                    (
+                        country_value not in ("-", "")
+                        and country_value not in COUNTRY_ZH.values()
+                        and COUNTRY_ZH.get(country_value) is not None
+                    )
+                    or (
+                        city_value not in ("-", "")
+                        and city_value not in CITY_ZH.values()
+                        and CITY_ZH.get(city_value) is not None
+                    )
+                )
+            )
             if cached.get("failed"):
                 if age < self.NEGATIVE_TTL:
                     return {}  # 负缓存期内不再重试
@@ -1611,7 +1622,10 @@ class ClawArmorV8:
             item = geo_cache.get(ip) or {}
             if item.get("failed"):
                 return "—"
-            parts = [str(item.get(key) or "") for key in ("country", "city")]
+            # 幂等中文化：无论缓存来自哪个版本，国家/城市统一过映射表
+            country = GeoLocationService._zh_country(item.get("country", ""))
+            city = GeoLocationService._zh_city(item.get("city", ""))
+            parts = [country, city]
             text = " ".join(part for part in parts if part and part != "-")
             if not text:
                 return "—"
