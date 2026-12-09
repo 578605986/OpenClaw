@@ -2,6 +2,7 @@
 # -*- coding: utf-8 -*-
 """ClawArmor v8 单元测试（仅在 Docker 内执行）。"""
 
+import json
 import os
 import subprocess
 import sys
@@ -61,6 +62,7 @@ class BaseCase(unittest.TestCase):
         geo = ca.GeoLocationService(
             self.config.geo_cache, self.logger,
             opener=lambda *a, **k: (_ for _ in ()).throw(RuntimeError("offline")))
+        geo.min_interval = 0
         return ca.ClawArmorV8(
             config=self.config, logger=self.logger,
             firewall=firewall, geo=geo, notifier=self.notifier)
@@ -236,6 +238,86 @@ class DigestTests(BaseCase):
         sent, body = armor.send_digest()
         self.assertFalse(sent)
         self.assertEqual(len(self.notices), 0)
+
+
+    def test_digest_marks_password_login_and_hardening_tip(self):
+        self.append("Accepted password for root from 203.0.113.9 port 2222 ssh2")
+        armor = self.armor()
+        body = armor.build_digest_html()
+        self.assertIn("密码登录", body)
+        self.assertIn("加固建议", body)
+        self.assertIn("PasswordAuthentication no", body)
+        # 0 值小时必须有可见基线，不能整列空白
+        self.assertIn("#dfe6e9", body)
+
+    def test_digest_omits_hardening_tip_when_all_key_based(self):
+        self.append("Accepted publickey for root from 198.51.100.20 port 4321 ssh2: "
+                    "ED25519 SHA256:AAAABBBBCCCCDDDDEEEEFFFF")
+        armor = self.armor()
+        body = armor.build_digest_html()
+        self.assertNotIn("加固建议", body)
+
+
+class GeoLocationTests(BaseCase):
+    class _Resp:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def read(self):
+            return json.dumps(self._payload).encode()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def _service(self, stubs):
+        calls = []
+
+        def opener(req, timeout=6, context=None):
+            url = req.full_url
+            calls.append(url)
+            for marker, payload in stubs:
+                if marker in url:
+                    if payload is None:
+                        raise RuntimeError("provider down")
+                    return self._Resp(payload)
+            raise RuntimeError("no stub for " + url)
+
+        svc = ca.GeoLocationService(
+            str(self.root / "geo.json"), self.logger, opener=opener)
+        svc.min_interval = 0
+        return svc, calls
+
+    def test_falls_back_to_second_provider(self):
+        svc, calls = self._service([
+            ("ip-api.com", None),
+            ("ipwho.is", {"success": True, "country": "United States",
+                          "region": "Texas", "city": "Houston",
+                          "connection": {"isp": "Acme"}}),
+        ])
+        result = svc.get("192.253.248.220")
+        self.assertEqual(result["country"], "United States")
+        self.assertEqual(result["city"], "Houston")
+        self.assertEqual(len(calls), 2)
+
+    def test_success_is_cached_and_not_refetched(self):
+        svc, calls = self._service([
+            ("ip-api.com", {"status": "success", "country": "Germany",
+                            "regionName": "Hesse", "city": "Frankfurt", "isp": "Hetzner"}),
+        ])
+        svc.get("213.209.159.202")
+        svc.get("213.209.159.202")
+        self.assertEqual(len(calls), 1)
+
+    def test_failure_is_negative_cached(self):
+        svc, calls = self._service([
+            ("ip-api.com", None), ("ipwho.is", None), ("ipapi.co", None),
+        ])
+        self.assertEqual(svc.get("159.65.230.244"), {})
+        self.assertEqual(svc.get("159.65.230.244"), {})
+        self.assertEqual(len(calls), 3)  # 负缓存期内不得重复打三个源
 
 
 class SecurityTests(BaseCase):

@@ -47,7 +47,7 @@ try:
 except ImportError:  # 邮件加密为可选项，缺失时仅禁用邮件通知
     Fernet = None  # type: ignore
 
-__version__ = "8.1.0"
+__version__ = "8.2.0"
 
 LOCAL_NETWORKS = (
     "127.0.0.0/8", "::1/128",
@@ -479,7 +479,21 @@ class FirewallManager:
 
 
 class GeoLocationService:
-    """持久化缓存、限速、保持证书校验。"""
+    """多源回退 + 持久化缓存 + 失败负缓存，全程保持证书校验。
+
+    v8.2 修复：v8.1 在 2 秒冷却期内直接丢弃查询，导致汇总邮件里
+    绝大多数 IP 显示为「- -」；且只依赖单一服务商，超时即永久缺失。
+    """
+
+    MIN_INTERVAL = 1.2      # ip-api 免费额度约 45 次/分钟
+    NEGATIVE_TTL = 1800     # 解析失败后 30 分钟内不重试，避免打爆配额
+    TTL = 7 * 86400         # 成功结果缓存 7 天
+
+    PROVIDERS = (
+        ("ip-api", "http://ip-api.com/json/{ip}?fields=status,country,regionName,city,isp"),
+        ("ipwho", "https://ipwho.is/{ip}"),
+        ("ipapi", "https://ipapi.co/{ip}/json/"),
+    )
 
     def __init__(self, cache_file: str, logger: SecureLogger,
                  opener: Optional[Callable[..., Any]] = None) -> None:
@@ -488,38 +502,97 @@ class GeoLocationService:
         self.cache: Dict[str, dict] = load_json(cache_file, {})
         self.opener = opener or urllib.request.urlopen
         self.last_request = 0.0
+        try:
+            self.min_interval = max(0.0, float(os.environ.get(
+                "CLAWARMOR_GEO_INTERVAL", self.MIN_INTERVAL)))
+        except ValueError:
+            self.min_interval = self.MIN_INTERVAL
 
-    def get(self, ip: str) -> Dict[str, str]:
+    @staticmethod
+    def _parse(source: str, data: Dict[str, Any]) -> Optional[Dict[str, str]]:
+        """按不同服务商的字段结构归一化；识别失败直接返回 None。"""
+        if not isinstance(data, dict):
+            return None
+        if source == "ip-api":
+            if data.get("status") != "success":
+                return None
+            country = data.get("country") or "-"
+            region = data.get("regionName") or "-"
+            city = data.get("city") or "-"
+            isp = data.get("isp") or "-"
+        elif source == "ipwho":
+            if not data.get("success"):
+                return None
+            country = data.get("country") or "-"
+            region = data.get("region") or "-"
+            city = data.get("city") or "-"
+            isp = (data.get("connection") or {}).get("isp") or "-"
+        else:  # ipapi.co
+            if data.get("error") or not data.get("country_name"):
+                return None
+            country = data.get("country_name") or "-"
+            region = data.get("region") or "-"
+            city = data.get("city") or "-"
+            isp = data.get("org") or "-"
+        return {
+            "country": str(country),
+            "region": str(region),
+            "city": str(city),
+            "isp": str(isp)[:60],
+        }
+
+    def _fetch(self, normalized: str) -> Optional[Dict[str, str]]:
+        context = ssl.create_default_context()  # 不禁用证书验证
+        last_error: Optional[str] = None
+        for source, template in self.PROVIDERS:
+            url = template.format(ip=normalized)
+            try:
+                req = urllib.request.Request(
+                    url, headers={"User-Agent": f"ClawArmor/{__version__}"})
+                with self.opener(req, timeout=6, context=context) as response:
+                    payload = response.read().decode("utf-8", errors="replace")
+                result = self._parse(source, json.loads(payload))
+                if result:
+                    return result
+                last_error = f"{source} 无有效数据"
+            except Exception as exc:  # noqa: BLE001 - 单一源失败继续回退
+                last_error = f"{source}: {exc}"
+                continue
+        if last_error:
+            self.logger.error(f"IP 归属查询全部失败 {normalized} ({last_error})")
+        return None
+
+    def get(self, ip: str, allow_wait: bool = True) -> Dict[str, str]:
         normalized = valid_ip(ip)
         if normalized is None:
             return {}
         cached = self.cache.get(normalized)
-        if cached and utc_now().timestamp() - float(cached.get("ts", 0)) < 7 * 86400:
-            return {k: str(v) for k, v in cached.items() if k != "ts"}
-        if time.time() - self.last_request < 2.0:
-            return {}
+        if cached:
+            age = utc_now().timestamp() - float(cached.get("ts", 0))
+            if cached.get("failed"):
+                if age < self.NEGATIVE_TTL:
+                    return {}  # 负缓存期内不再重试
+            elif age < self.TTL:
+                return {k: str(v) for k, v in cached.items() if k != "ts"}
+
+        gap = time.time() - self.last_request
+        if gap < self.min_interval:
+            if not allow_wait:
+                return {}  # 监控热路径不阻塞，等下一轮
+            time.sleep(self.min_interval - gap)
         self.last_request = time.time()
+
+        result = self._fetch(normalized)
+        now = utc_now().timestamp()
+        if result:
+            self.cache[normalized] = dict(result, ts=now)
+        else:
+            self.cache[normalized] = {"ts": now, "failed": True}
         try:
-            context = ssl.create_default_context()  # 不禁用证书验证
-            url = f"https://ipapi.co/{normalized}/json/"
-            req = urllib.request.Request(url, headers={"User-Agent": "ClawArmor/8.0"})
-            with self.opener(req, timeout=6, context=context) as response:
-                data = json.loads(response.read().decode("utf-8", errors="replace"))
-            if "error" in data:
-                return {}
-            result = {
-                "country": str(data.get("country_name", "-")),
-                "region": str(data.get("region", "-")),
-                "city": str(data.get("city", "-")),
-                "isp": str(data.get("org", "-"))[:60],
-            }
-            result["ts"] = utc_now().timestamp()
-            self.cache[normalized] = result
             atomic_write_json(self.cache_file, self.cache)
-            return {k: str(v) for k, v in result.items() if k != "ts"}
-        except Exception as exc:  # noqa: BLE001 - 地理位置查询失败不影响主流程
-            self.logger.error(f"IP 归属查询失败 {normalized}: {exc}")
-            return {}
+        except OSError as exc:
+            self.logger.error(f"写入地理缓存失败: {exc}")
+        return result or {}
 
 
 class SecureConfigManager:
@@ -694,7 +767,7 @@ class ClawArmorV8:
         if not self.firewall.ban(event.ip):
             self.logger.error(f"封禁执行失败，未写入数据库: {event.ip}")
             return
-        location = self.geo.get(event.ip)
+        location = self.geo.get(event.ip, allow_wait=False)
         self.bans[event.ip] = {
             "banned_at": iso(now),
             "reason": "SSH 暴力破解",
@@ -725,7 +798,7 @@ class ClawArmorV8:
         self.trusted.learn(event.ip, event.user)
         if not first or not self._cooldown_ok(f"login:{event.ip}"):
             return
-        location = self.geo.get(event.ip)
+        location = self.geo.get(event.ip, allow_wait=False)
         self.logger.warning(
             f"陌生 IP 成功登录 {event.ip} | 用户: {event.user} | 方式: {event.method} | "
             f"归属: {location.get('country', '-')}/{location.get('city', '-')}")
@@ -821,24 +894,35 @@ class ClawArmorV8:
         failed, accepted, fingerprints, hourly = self.collect_digest_stats()
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         top_failed = sorted(failed.items(), key=lambda kv: kv[1], reverse=True)[:10]
+        top_accepted = sorted(accepted.items(), key=lambda kv: kv[1], reverse=True)[:10]
+        # 发信前补齐归属地：多源回退 + 限速内自动排队（离线时最多等 min_interval）
+        for addr in {a for a, _ in top_failed} | {a for a, _ in top_accepted}:
+            self.geo.get(addr, allow_wait=True)
         geo_cache = load_json(self.config.geo_cache, {})
         peak = max(hourly) or 1
 
         def location(ip: str) -> str:
-            item = geo_cache.get(ip, {})
-            return f"{item.get('country', '-')} {item.get('city', '-')}".strip()
+            item = geo_cache.get(ip) or {}
+            if item.get("failed"):
+                return "—"
+            parts = [str(item.get(key) or "") for key in ("country", "city")]
+            text = " ".join(part for part in parts if part and part != "-")
+            return text or "—"
 
         def esc(value: Any) -> str:
             return html.escape(str(value))
 
         # 24 小时柱状趋势（表格单元格 + 高度百分比，纯内联样式）
+        # 0 值不再留空：画 2px 基线，避免被误读为「数据缺失」
         trend_cells = "".join(
             f"<td width='4.16%' align='center' valign='bottom' style='padding:0 1px;'>"
             f"<table role='presentation' width='100%' cellspacing='0' cellpadding='0' border='0'>"
-            f"<tr><td height='{int(52 * count / peak)}' bgcolor='#0984e3' "
+            f"<tr><td height='{max(2, int(52 * count / peak)) if count else 2}' "
+            f"bgcolor='{'#0984e3' if count else '#dfe6e9'}' "
             f"style='font-size:0;line-height:0;'>&nbsp;</td></tr>"
-            f"<tr><td height='{52 - int(52 * count / peak)}' style='font-size:0;line-height:0;'>&nbsp;</td></tr>"
-            f"</table><span style='font-size:9px;color:#888;'>{h:02d}</span></td>"
+            f"<tr><td height='{52 - (max(2, int(52 * count / peak)) if count else 2)}' "
+            f"style='font-size:0;line-height:0;'>&nbsp;</td></tr>"
+            f"</table><span style='font-size:9px;color:{'#888' if count else '#ccc'};'>{h:02d}</span></td>"
             for h, count in enumerate(hourly)
         )
         rows = "".join(
@@ -856,13 +940,35 @@ class ClawArmorV8:
             f"<td style='padding:7px 0;border-bottom:1px solid #f1f2f6;font-size:12px;color:#666;'>{esc(data.get('reason', '-'))}</td></tr>"
             for ip, data in list(self.bans.items())[:10]
         ) or "<tr><td colspan='3' style='padding:12px;color:#999;'>暂无封禁记录</td></tr>"
+        def auth_badge(ip: str) -> str:
+            """有指纹标注为密钥登录，无指纹则明确标红为密码登录。"""
+            fp = str(fingerprints.get(ip) or "")
+            if fp:
+                short = fp if len(fp) <= 24 else fp[:21] + "…"
+                return ("<span style='background:#dff9fb;color:#0984e3;padding:2px 7px;"
+                        f"border-radius:9px;font-size:11px;'>密钥 {esc(short)}</span>")
+            return ("<span style='background:#ff7675;color:#ffffff;padding:2px 7px;"
+                    "border-radius:9px;font-size:11px;'>密码登录</span>")
+
+        password_logins = [ip for ip in accepted if not fingerprints.get(ip)]
         accepted_rows = "".join(
             f"<tr><td style='padding:7px 0;border-bottom:1px solid #f1f2f6;font-family:Consolas,monospace;font-size:12px;'>{esc(ip)}</td>"
-            f"<td style='padding:7px 0;border-bottom:1px solid #f1f2f6;font-size:12px;color:#666;'>{count} 次 · {esc(location(ip))}</td>"
-            f"<td style='padding:7px 0;border-bottom:1px solid #f1f2f6;font-size:11px;color:#888;'>"
-            f"{esc(fingerprints.get(ip, '无指纹')) or '密码登录'}</td></tr>"
-            for ip, count in sorted(accepted.items(), key=lambda kv: kv[1], reverse=True)[:10]
+            f"<td style='padding:7px 0;border-bottom:1px solid #f1f2f6;font-size:12px;color:#666;'>{count} 次<br>"
+            f"<span style='color:#888;font-size:11px;'>{esc(location(ip))}</span></td>"
+            f"<td style='padding:7px 0;border-bottom:1px solid #f1f2f6;text-align:right;'>{auth_badge(ip)}</td></tr>"
+            for ip, count in top_accepted
         ) or "<tr><td colspan='3' style='padding:12px;color:#999;'>窗口内无成功登录</td></tr>"
+        hardening_block = (
+            "<tr><td style='padding:4px 30px 16px;'>"
+            "<table role='presentation' width='100%' cellspacing='0' cellpadding='0' border='0' bgcolor='#ffeaea' "
+            "style='background-color:#ffeaea;border-left:4px solid #d63031;'>"
+            "<tr><td style='padding:14px 16px;font-size:12px;color:#8b0000;'>"
+            "<b>加固建议：仍在接受密码登录</b><br>"
+            f"窗口内有 {len(password_logins)} 个来源通过密码方式成功登录。"
+            "密码登录是暴力破解唯一可能的成功路径，建议改为仅密钥认证："
+            "<code>PasswordAuthentication no</code> 后重启 sshd，并确认密钥可正常登录再断开当前会话。"
+            "</td></tr></table></td></tr>"
+        ) if password_logins else ""
 
         return f"""<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="UTF-8">
@@ -936,6 +1042,7 @@ ClawArmor 安全汇总 · {esc(sum(failed.values()))} 次失败尝试 · {esc(le
     </td>
   </tr></table>
 </td></tr>
+{hardening_block}
 <tr><td style="padding:16px 30px;">
   <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" bgcolor="#fff8e1"
          style="background-color:#fff8e1;border-left:4px solid #fdcb6e;">
