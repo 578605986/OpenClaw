@@ -436,6 +436,29 @@ class GeoLocationTests(BaseCase):
         self.assertEqual(svc.get("159.65.230.244"), {})
         self.assertEqual(len(calls), 3)  # 负缓存期内不得重复打三个源
 
+    def test_legacy_english_cache_is_refreshed_to_zh(self):
+        """v8 遗留的英文国家缓存必须被识别并强制重查为中文，不能命中 7 天 TTL。"""
+        import time as _time
+        cache_file = str(self.root / "geo2.json")
+        # 预写一份 v8 旧格式缓存（英文国家名）
+        old = {
+            "137.74.12.203": {"ts": _time.time() - 60, "country": "France",
+                              "region": "Hauts-de-France", "city": "Roubaix", "isp": "OVH SAS"}
+        }
+        with open(cache_file, "w", encoding="utf-8") as fh:
+            json.dump(old, fh)
+        calls = []
+        def opener(req, timeout=6, context=None):
+            calls.append(req.full_url)
+            return self._Resp({"status": "success", "country": "法国",
+                               "countryCode": "FR", "regionName": "上法兰西",
+                               "city": "鲁贝", "isp": "OVH SAS"})
+        svc = ca.GeoLocationService(cache_file, self.logger, opener=opener)
+        svc.min_interval = 0
+        result = svc.get("137.74.12.203")
+        self.assertEqual(result["country"], "法国")
+        self.assertEqual(len(calls), 1)  # 确认真的重新查询了
+
 
 class SecurityTests(BaseCase):
     def test_no_tls_verification_bypass_in_source(self):
