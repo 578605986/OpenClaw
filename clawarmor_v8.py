@@ -57,7 +57,7 @@ try:
 except ImportError:  # 邮件加密为可选项，缺失时仅禁用邮件通知
     Fernet = None  # type: ignore
 
-__version__ = "9.0.1"
+__version__ = "9.0.2"
 
 LOCAL_NETWORKS = (
     "127.0.0.0/8", "::1/128",
@@ -103,6 +103,58 @@ COUNTRY_ZH = {
     "Cameroon": "喀麦隆", "Ivory Coast": "科特迪瓦", "Cote d'Ivoire": "科特迪瓦",
     "Senegal": "塞内加尔", "Somalia": "索马里",
     "Netherlands Antilles": "荷属安的列斯", "Seychelles": "塞舌尔", "Mauritius": "毛里求斯",
+}
+
+# 常见城市英文名 → 中文（ip-api 的 lang=zh-CN 对城市名的翻译覆盖有限，
+# 常见攻击源城市与国内主要城市在此补充映射；映射不到保留原文）
+CITY_ZH = {
+    # 中国主要城市
+    "Beijing": "北京", "Beijing Shi": "北京", "Shanghai": "上海", "Shanghai Shi": "上海",
+    "Guangzhou": "广州", "Shenzhen": "深圳", "Chengdu": "成都", "Chongqing": "重庆",
+    "Hangzhou": "杭州", "Wuhan": "武汉", "Xi'an": "西安", "Xian": "西安",
+    "Nanjing": "南京", "Tianjin": "天津", "Suzhou": "苏州", "Changsha": "长沙",
+    "Zhengzhou": "郑州", "Qingdao": "青岛", "Dalian": "大连", "Shenyang": "沈阳",
+    "Kunming": "昆明", "Xiamen": "厦门", "Fuzhou": "福州", "Hefei": "合肥",
+    "Nanchang": "南昌", "Guiyang": "贵阳", "Nanning": "南宁", "Haikou": "海口",
+    "Lanzhou": "兰州", "Urumqi": "乌鲁木齐", "Hohhot": "呼和浩特", "Yinchuan": "银川",
+    "Lhasa": "拉萨", "Jinan": "济南", "Taiyuan": "太原", "Shijiazhuang": "石家庄",
+    "Harbin": "哈尔滨", "Changchun": "长春", "Wuxi": "无锡", "Ningbo": "宁波",
+    "Zhuhai": "珠海", "Foshan": "佛山", "Dongguan": "东莞", "Zhongshan": "中山",
+    # 常见海外攻击源城市
+    "Frankfurt": "法兰克福", "Frankfurt am Main": "法兰克福", "Berlin": "柏林",
+    "Munich": "慕尼黑", "Hamburg": "汉堡", "Amsterdam": "阿姆斯特丹", "Rotterdam": "鹿特丹",
+    "The Hague": "海牙", "London": "伦敦", "Manchester": "曼彻斯特", "Paris": "巴黎",
+    "Marseille": "马赛", "Lyon": "里昂", "Roubaix": "鲁贝", "Gravelines": "格拉沃利讷",
+    "Strasbourg": "斯特拉斯堡", "Madrid": "马德里", "Barcelona": "巴塞罗那",
+    "Milan": "米兰", "Rome": "罗马", "Vienna": "维也纳", "Zurich": "苏黎世",
+    "Geneva": "日内瓦", "Warsaw": "华沙", "Prague": "布拉格", "Bucharest": "布加勒斯特",
+    "Sofia": "索菲亚", "Budapest": "布达佩斯", "Athens": "雅典", "Lisbon": "里斯本",
+    "Stockholm": "斯德哥尔摩", "Oslo": "奥斯陆", "Copenhagen": "哥本哈根",
+    "Helsinki": "赫尔辛基", "Dublin": "都柏林", "Dubai": "迪拜", "Istanbul": "伊斯坦布尔",
+    "Tel Aviv": "特拉维夫", "Moscow": "莫斯科", "Saint Petersburg": "圣彼得堡",
+    "Kyiv": "基辅", "Minsk": "明斯克",
+    "New York": "纽约", "Los Angeles": "洛杉矶", "San Francisco": "旧金山",
+    "San Jose": "圣何塞", "Seattle": "西雅图", "Chicago": "芝加哥", "Houston": "休斯顿",
+    "Dallas": "达拉斯", "Miami": "迈阿密", "Atlanta": "亚特兰大", "Boston": "波士顿",
+    "Denver": "丹佛", "Phoenix": "菲尼克斯", "Las Vegas": "拉斯维加斯",
+    "Toronto": "多伦多", "Montreal": "蒙特利尔", "Vancouver": "温哥华",
+    "Mexico City": "墨西哥城", "Sao Paulo": "圣保罗", "Rio de Janeiro": "里约热内卢",
+    "Buenos Aires": "布宜诺斯艾利斯", "Santiago": "圣地亚哥", "Lima": "利马",
+    "Bogota": "波哥大", "Sydney": "悉尼", "Melbourne": "墨尔本", "Brisbane": "布里斯班",
+    "Perth": "珀斯", "Auckland": "奥克兰", "Singapore": "新加坡", "Kuala Lumpur": "吉隆坡",
+    "Bangkok": "曼谷", "Jakarta": "雅加达", "Manila": "马尼拉", "Ho Chi Minh City": "胡志明市",
+    "Hanoi": "河内", "Seoul": "首尔", "Busan": "釜山", "Tokyo": "东京", "Osaka": "大阪",
+    "Nagoya": "名古屋", "Mumbai": "孟买", "Delhi": "德里", "Bangalore": "班加罗尔",
+    "Karachi": "卡拉奇", "Tehran": "德黑兰", "Riyadh": "利雅得", "Jeddah": "吉达",
+    "Cairo": "开罗", "Lagos": "拉各斯", "Nairobi": "内罗毕", "Johannesburg": "约翰内斯堡",
+    "Cape Town": "开普敦", "Casablanca": "卡萨布兰卡",
+    "Ashburn": "阿什本", "Phoenix": "菲尼克斯", "North Bergen": "北伯根",
+    "Echt-Susteren": "埃赫特-叙斯特伦", "Augsburg": "奥格斯堡", "Brussels": "布鲁塞尔",
+    "Antwerp": "安特卫普", "Helsinki": "赫尔辛基", "Tallinn": "塔林", "Riga": "里加",
+    "Vilnius": "维尔纽斯", "Bratislava": "布拉迪斯拉发", "Ljubljana": "卢布尔雅那",
+    "Zagreb": "萨格勒布", "Sarajevo": "萨拉热窝", "Skopje": "斯科普里", "Tirana": "地拉那",
+    "Chisinau": "基希讷乌", "Tbilisi": "第比利斯", "Yerevan": "埃里温", "Baku": "巴库",
+    "Almaty": "阿拉木图", "Tashkent": "塔什干",
 }
 
 # 单行日志正则：同时覆盖 IPv4 与 IPv6，且限制长度防止 ReDoS
@@ -576,6 +628,14 @@ class GeoLocationService:
         return COUNTRY_ZH.get(text, text)
 
     @staticmethod
+    def _zh_city(name: Any) -> str:
+        """尽量把英文城市名转成中文；映射不到的保留原文。"""
+        text = str(name or "").strip()
+        if not text or text == "-":
+            return "-"
+        return CITY_ZH.get(text, text)
+
+    @staticmethod
     def _parse(source: str, data: Dict[str, Any]) -> Optional[Dict[str, str]]:
         """按不同服务商的字段结构归一化；识别失败直接返回 None。"""
         if not isinstance(data, dict):
@@ -603,8 +663,8 @@ class GeoLocationService:
             isp = data.get("org") or "-"
         return {
             "country": GeoLocationService._zh_country(country),
-            "region": str(region),
-            "city": str(city),
+            "region": GeoLocationService._zh_city(region),
+            "city": GeoLocationService._zh_city(city),
             "isp": str(isp)[:60],
         }
 

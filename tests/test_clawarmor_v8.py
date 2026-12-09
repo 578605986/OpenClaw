@@ -396,7 +396,7 @@ class GeoLocationTests(BaseCase):
         result = svc.get("192.253.248.220")
         # v9：归属地统一转中文
         self.assertEqual(result["country"], "美国")
-        self.assertEqual(result["city"], "Houston")
+        self.assertEqual(result["city"], "休斯顿")
         self.assertEqual(len(calls), 2)
 
     def test_zh_country_mapping(self):
@@ -415,8 +415,15 @@ class GeoLocationTests(BaseCase):
         ])
         result = svc.get("8.147.56.235")
         self.assertEqual(result["country"], "美国")
-        self.assertEqual(result["city"], "Los Angeles")
+        self.assertEqual(result["city"], "洛杉矶")
         self.assertEqual(len(calls), 1)
+
+    def test_city_mapping(self):
+        self.assertEqual(ca.GeoLocationService._zh_city("Beijing"), "北京")
+        self.assertEqual(ca.GeoLocationService._zh_city("Los Angeles"), "洛杉矶")
+        self.assertEqual(ca.GeoLocationService._zh_city("Roubaix"), "鲁贝")
+        # 映射表没有的城市保留原文
+        self.assertEqual(ca.GeoLocationService._zh_city("SomeSmallTown"), "SomeSmallTown")
 
     def test_success_is_cached_and_not_refetched(self):
         svc, calls = self._service([
