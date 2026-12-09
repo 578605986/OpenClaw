@@ -515,6 +515,29 @@ class GeoLocationTests(BaseCase):
         self.assertEqual(result["city"], "奥格斯堡")
         self.assertEqual(len(calls), 0)  # 全中文缓存 → 不重查
 
+    def test_legacy_gemeente_city_cache_is_refreshed(self):
+        """荷兰带 'Gemeente ' 前缀的英文城市缓存必须触发重查（v9.0.4 遗留）。"""
+        import time as _time
+        cache_file = str(self.root / "geo5.json")
+        old = {
+            "192.253.248.220": {"ts": _time.time() - 60, "country": "荷兰",
+                                "region": "Limburg", "city": "Gemeente Echt-Susteren",
+                                "isp": "Gigabit"}
+        }
+        with open(cache_file, "w", encoding="utf-8") as fh:
+            json.dump(old, fh)
+        calls = []
+        def opener(req, timeout=6, context=None):
+            calls.append(req.full_url)
+            return self._Resp({"status": "success", "country": "荷兰",
+                               "countryCode": "NL", "regionName": "Limburg",
+                               "city": "埃赫特-叙斯特伦", "isp": "Gigabit"})
+        svc = ca.GeoLocationService(cache_file, self.logger, opener=opener)
+        svc.min_interval = 0
+        result = svc.get("192.253.248.220")
+        self.assertEqual(result["city"], "埃赫特-叙斯特伦")
+        self.assertEqual(len(calls), 1)  # 前缀英文 → 必须重查
+
 
 class SecurityTests(BaseCase):
     def test_no_tls_verification_bypass_in_source(self):

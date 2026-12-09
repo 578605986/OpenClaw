@@ -57,7 +57,7 @@ try:
 except ImportError:  # 邮件加密为可选项，缺失时仅禁用邮件通知
     Fernet = None  # type: ignore
 
-__version__ = "9.0.4"
+__version__ = "9.0.5"
 
 LOCAL_NETWORKS = (
     "127.0.0.0/8", "::1/128",
@@ -702,6 +702,8 @@ class GeoLocationService:
             # （v8 全英文；v9.0.1 只有国家转中文、城市仍英文），忽略 7 天 TTL 强制重查一次
             country_value = str(cached.get("country", "") or "")
             city_value = str(cached.get("city", "") or "")
+            # 剥离荷兰 "Gemeente " 前缀后判定，与 _zh_city 的映射逻辑保持一致
+            city_stripped = re.sub(r"^Gemeente\s+", "", city_value, flags=re.IGNORECASE)
             legacy_english = (
                 not cached.get("failed")
                 and (
@@ -713,7 +715,7 @@ class GeoLocationService:
                     or (
                         city_value not in ("-", "")
                         and city_value not in CITY_ZH.values()
-                        and CITY_ZH.get(city_value) is not None
+                        and (CITY_ZH.get(city_value) or CITY_ZH.get(city_stripped)) is not None
                     )
                 )
             )
