@@ -149,6 +149,74 @@ class BanLogicTests(BaseCase):
         self.assertEqual(len(armor.bans), 0)
 
 
+class BanDurationTests(BaseCase):
+    """递增封禁时长与到期自动解封。"""
+
+    FAILED = "Failed password for root from 203.0.113.50 port 1234 ssh2"
+
+    def _armor(self):
+        self.blocked = set()
+
+        def runner(argv, timeout=10):
+            action = argv[1]
+            if "-s" not in argv:
+                return FakeResult(0)
+            ip = argv[argv.index("-s") + 1]
+            if action == "-C":
+                return FakeResult(0 if ip in self.blocked else 1)
+            if action == "-A":
+                self.blocked.add(ip)
+                return FakeResult(0)
+            if action == "-D":
+                if ip in self.blocked:
+                    self.blocked.discard(ip)
+                    return FakeResult(0)
+                return FakeResult(1)
+            return FakeResult(0)
+
+        return self.armor(runner=runner)
+
+    def _three_failures(self):
+        for _ in range(3):
+            self.append(self.FAILED)
+
+    def test_first_ban_uses_base_duration(self):
+        armor = self._armor()
+        self._three_failures()
+        armor.run_once()
+        record = armor.bans["203.0.113.50"]
+        self.assertEqual(record["duration"], armor.config.ban_time)
+        self.assertEqual(record["strikes"], 1)
+        self.assertTrue(record.get("expire_at"))
+
+    def test_repeat_offender_duration_doubles_after_expiry(self):
+        armor = self._armor()
+        self._three_failures()
+        armor.run_once()
+        # 人为把到期时间放到过去，模拟封禁结束
+        armor.bans["203.0.113.50"]["expire_at"] = "2000-01-01T00:00:00+00:00"
+        armor.run_once()
+        self.assertNotIn("203.0.113.50", armor.bans)
+        self.assertEqual(armor.strikes["203.0.113.50"], 1)
+        self.assertNotIn("203.0.113.50", self.blocked)
+        # 再次违规：第二次封禁时长翻倍
+        armor.events.clear()  # 跳过告警冷却，专注验证时长递增
+        self._three_failures()
+        armor.run_once()
+        record = armor.bans["203.0.113.50"]
+        self.assertEqual(record["strikes"], 2)
+        self.assertEqual(record["duration"], armor.config.ban_time * 2)
+
+    def test_manual_ban_is_never_auto_expired(self):
+        armor = self._armor()
+        armor.bans["198.51.100.9"] = {
+            "banned_at": ca.iso(ca.utc_now()),
+            "reason": "手动封禁", "manual": True, "strikes": 1, "location": {},
+        }
+        armor.run_once()
+        self.assertIn("198.51.100.9", armor.bans)
+
+
 class FirewallTests(BaseCase):
     def test_chain_created_and_rule_not_duplicated(self):
         calls = []

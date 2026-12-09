@@ -47,7 +47,7 @@ try:
 except ImportError:  # 邮件加密为可选项，缺失时仅禁用邮件通知
     Fernet = None  # type: ignore
 
-__version__ = "8.2.0"
+__version__ = "8.3.0"
 
 LOCAL_NETWORKS = (
     "127.0.0.0/8", "::1/128",
@@ -133,6 +133,8 @@ class SecurityConfig:
 
     ban_threshold: int = int(os.environ.get("CLAWARMOR_BAN_THRESHOLD", "3"))
     window_seconds: int = int(os.environ.get("CLAWARMOR_WINDOW", "300"))
+    ban_time: int = int(os.environ.get("CLAWARMOR_BAN_TIME", "3600"))
+    max_ban_time: int = int(os.environ.get("CLAWARMOR_MAX_BAN_TIME", "604800"))
     monitor_interval: int = int(os.environ.get("CLAWARMOR_INTERVAL", "5"))
     alert_cooldown: int = int(os.environ.get("CLAWARMOR_ALERT_COOLDOWN", "86400"))
     max_ban_list: int = int(os.environ.get("CLAWARMOR_MAX_BANS", "10000"))
@@ -148,6 +150,10 @@ class SecurityConfig:
             self.window_seconds = 300
         if self.monitor_interval < 1:
             self.monitor_interval = 5
+        if self.ban_time < 60:
+            self.ban_time = 3600
+        if self.max_ban_time < self.ban_time:
+            self.max_ban_time = self.ban_time
 
 
 class SecureLogger:
@@ -709,6 +715,10 @@ class ClawArmorV8:
         )
         self.known_keys = KnownKeys(self.config.key_file, self.logger)
         self.bans: Dict[str, dict] = load_json(self.config.ban_db, {})
+        # 违规计数独立持久化：解封后仍保留，用于递增封禁时长
+        self.strikes_file = os.path.join(
+            os.path.dirname(self.config.ban_db) or ".", "v8_strikes.json")
+        self.strikes: Dict[str, int] = load_json(self.strikes_file, {})
         self.attempts: Dict[str, Deque[datetime]] = defaultdict(deque)
         self.events: Dict[str, datetime] = {}
         self._running = False
@@ -768,8 +778,15 @@ class ClawArmorV8:
             self.logger.error(f"封禁执行失败，未写入数据库: {event.ip}")
             return
         location = self.geo.get(event.ip, allow_wait=False)
+        # 递增封禁：同一 IP 反复违规，时长按 1x/2x/4x… 翻倍，上限 max_ban_time
+        strikes = int(self.strikes.get(event.ip, 0)) + 1
+        duration = min(self.config.ban_time * (2 ** (strikes - 1)),
+                       self.config.max_ban_time)
         self.bans[event.ip] = {
             "banned_at": iso(now),
+            "expire_at": iso(now + timedelta(seconds=duration)),
+            "duration": duration,
+            "strikes": strikes,
             "reason": "SSH 暴力破解",
             "attempt_count": len(queue),
             "window_seconds": self.config.window_seconds,
@@ -778,15 +795,41 @@ class ClawArmorV8:
         self._save_bans()
         self.logger.warning(
             f"触发封禁 {event.ip} | {len(queue)} 次失败 / {self.config.window_seconds}s | "
+            f"时长 {duration}s（第 {strikes} 次违规）| "
             f"归属: {location.get('country', '-')}/{location.get('city', '-')}")
         self.notifier.notify("SSH 暴力破解已封禁", {
             "IP": event.ip,
             "失败次数": len(queue),
             "时间窗": f"{self.config.window_seconds}s",
+            "封禁时长": f"{duration}s（第 {strikes} 次违规，到期自动解封）",
             "归属地": f"{location.get('country', '-')} {location.get('city', '-')}",
             "运营商": location.get("isp", "-"),
         })
         queue.clear()
+
+    def expire_bans(self) -> int:
+        """到期自动解封，并把违规次数结转到 strikes，供下次递增。"""
+        now = utc_now()
+        released = 0
+        for ip, data in list(self.bans.items()):
+            if data.get("manual"):
+                continue  # 手动封禁不自动解除
+            expire = parse_time(str(data.get("expire_at", "")))
+            if expire is None or expire > now:
+                continue
+            if not self.firewall.unban(ip):
+                self.logger.error(f"到期解封失败，保留记录待下次重试: {ip}")
+                continue
+            self.strikes[ip] = int(data.get("strikes", 1))
+            self.bans.pop(ip, None)
+            released += 1
+            self.logger.info(
+                f"封禁到期自动解封: {ip}（累计违规 {self.strikes[ip]} 次，"
+                f"下次时长 {min(self.config.ban_time * (2 ** self.strikes[ip]), self.config.max_ban_time)}s）")
+        if released:
+            self._save_bans()
+            atomic_write_json(self.strikes_file, self.strikes)
+        return released
 
     def handle_accepted(self, event: SecurityEvent) -> None:
         if self.trusted.is_trusted(event.ip):
@@ -821,11 +864,15 @@ class ClawArmorV8:
                 self.handle_failed(event)
             elif event.kind == "accepted":
                 self.handle_accepted(event)
+        self.expire_bans()
         return len(events)
 
     def monitor_loop(self) -> None:
         self._running = True
-        self.logger.info(f"ClawArmor v{__version__} 启动 | 阈值 {self.config.ban_threshold}/{self.config.window_seconds}s")
+        self.logger.info(
+            f"ClawArmor v{__version__} 启动 | 阈值 {self.config.ban_threshold}/"
+            f"{self.config.window_seconds}s | 封禁 {self.config.ban_time}s 起，"
+            f"递增上限 {self.config.max_ban_time}s")
         self.logger.info(f"日志源: {', '.join(self.config.auth_logs)}")
 
         def stop(_signum: int, _frame: Any) -> None:
@@ -845,9 +892,19 @@ class ClawArmorV8:
         print("=" * 70)
         print(f"封禁列表（{len(self.bans)}）")
         print("=" * 70)
+        now = utc_now()
         for ip, data in self.bans.items():
             loc = data.get("location", {})
+            expire = parse_time(str(data.get("expire_at", "")))
+            if data.get("manual"):
+                remain = "手动（不自动解封）"
+            elif expire is None:
+                remain = "永久"
+            else:
+                left = int((expire - now).total_seconds())
+                remain = f"剩余 {left}s" if left > 0 else "待解封"
             print(f"{ip} | {data.get('banned_at', '-')} | {data.get('reason', '-')} | "
+                  f"{remain} | 第 {data.get('strikes', 1)} 次 | "
                   f"{loc.get('country', '-')}/{loc.get('city', '-')}")
 
     def collect_digest_stats(self, max_bytes: int = 2 * 1024 * 1024
@@ -934,9 +991,21 @@ class ClawArmorV8:
             f"{'已封禁' if ip in self.bans else '监控中'}</span></td></tr>"
             for ip, count in top_failed
         ) or "<tr><td colspan='4' style='padding:16px;color:#999;text-align:center;'>窗口内无攻击记录</td></tr>"
+        def ban_remain(data: dict) -> str:
+            if data.get("manual"):
+                return "手动"
+            expire = parse_time(str(data.get("expire_at", "")))
+            if expire is None:
+                return "永久"
+            left = int((expire - utc_now()).total_seconds())
+            if left <= 0:
+                return "待解封"
+            return f"{left // 3600}h{(left % 3600) // 60}m 后解封"
+
         ban_rows = "".join(
             f"<tr><td style='padding:7px 0;border-bottom:1px solid #f1f2f6;font-family:Consolas,monospace;font-size:12px;'>{esc(ip)}</td>"
-            f"<td style='padding:7px 0;border-bottom:1px solid #f1f2f6;font-size:12px;color:#666;'>{esc(data.get('banned_at', '-'))}</td>"
+            f"<td style='padding:7px 0;border-bottom:1px solid #f1f2f6;font-size:12px;color:#666;'>"
+            f"{esc(ban_remain(data))}<br><span style='color:#aaa;font-size:11px;'>第 {data.get('strikes', 1)} 次 · {esc(location(ip))}</span></td>"
             f"<td style='padding:7px 0;border-bottom:1px solid #f1f2f6;font-size:12px;color:#666;'>{esc(data.get('reason', '-'))}</td></tr>"
             for ip, data in list(self.bans.items())[:10]
         ) or "<tr><td colspan='3' style='padding:12px;color:#999;'>暂无封禁记录</td></tr>"
@@ -1085,7 +1154,7 @@ def build_parser() -> Any:
     parser = argparse.ArgumentParser(description=f"ClawArmor v{__version__}")
     parser.add_argument("command", choices=[
         "monitor", "once", "list", "ban", "unban", "trust", "trust-key", "key-init",
-        "diagnose", "digest", "init-offset", "reset-offset"])
+        "diagnose", "digest", "init-offset", "reset-offset", "expire"])
     parser.add_argument("ip", nargs="?", default="")
     parser.add_argument("note", nargs="?", default="")
     return parser
@@ -1109,7 +1178,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 2
         ok = armor.firewall.ban(ip) if command == "ban" else armor.firewall.unban(ip)
         if ok and command == "ban":
-            armor.bans[ip] = {"banned_at": iso(utc_now()), "reason": "手动封禁", "location": {}}
+            armor.bans[ip] = {
+                "banned_at": iso(utc_now()), "reason": "手动封禁",
+                "manual": True, "strikes": 1, "location": {},
+            }
             armor._save_bans()
         elif ok and command == "unban":
             armor.bans.pop(ip, None)
@@ -1137,6 +1209,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         sent, html_body = armor.send_digest()
         print(html_body)
         return 0 if (sent or not armor.config.email_enabled) else 1
+    elif command == "expire":
+        released = armor.expire_bans()
+        print(f"本次到期解封: {released} 个")
     elif command == "init-offset":
         armor.reader.initialize()
         print("日志偏移已定位到当前末尾，历史日志不会回放")

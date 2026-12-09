@@ -45,7 +45,15 @@ clawarmor digest              # 立即生成并发送一次汇总邮件
 clawarmor init-offset         # 偏移定位到日志末尾（安装时自动执行，防历史回放）
 clawarmor key-init            # 从历史日志提取密钥指纹基线（安装时自动执行）
 clawarmor trust-key SHA256:xx # 登记新密钥指纹
+clawarmor expire              # 立即执行到期解封检查
 ```
+
+## 封禁策略：临时 + 递增（借鉴 CrowdSec）
+
+- 首次封禁默认 1 小时，监控循环每轮检查到期并**自动解封**，封禁链不会无限膨胀。
+- 同一 IP 反复违规，时长按 `1h → 2h → 4h → …` 翻倍，上限 7 天。
+- 违规次数持久化在 `/opt/clawarmor/v8_strikes.json`，解封后不清零，下次直接按更高档位封禁。
+- `clawarmor ban <IP>` 手动封禁标记为 `manual`，**永远不自动解封**，需人工 `unban`。
 
 ## 动态出口 IP：按密钥指纹信任（推荐）
 
@@ -63,8 +71,10 @@ clawarmor trust-key SHA256:xx # 登记新密钥指纹
 
 v8 内置 `digest` 命令，安装器会配置每 3 小时执行一次，生成与旧版同类的安全汇总报表并发送邮件：
 
-- 统计窗口内失败尝试、攻击源、成功登录来源、封禁清单、可信出口数量。
-- 数据来源为 `/var/log/auth.log` 尾部与 v8 本地状态，**不依赖 `lastb`**，且查询归属地只读本地缓存，不额外发网络请求。
+- 统计窗口内失败尝试、攻击源、成功登录来源、封禁清单（含剩余时长与违规次数）、可信出口数量。
+- 数据来源为 `/var/log/auth.log` 尾部与 v8 本地状态，**不依赖 `lastb`**。
+- 归属地在发信前补齐：`ip-api` → `ipwho.is` → `ipapi.co` 三级回退，成功缓存 7 天、失败负缓存 30 分钟，监控热路径不发起网络请求。
+- 检测到密码登录成功时，邮件自动输出「关闭 PasswordAuthentication」加固建议。
 - 邮件正文全部 HTML 转义；SMTP 使用 `ssl.create_default_context()`，**不再禁用证书校验**。
 - 凭证从 `/etc/clawarmor/config.enc` 解密读取，兼容旧版字段；支持可选 `smtp_server` / `smtp_port`，默认 `smtp.qq.com:465`。
 - 旧版明文 `/opt/clawarmor/config.py` 迁移后会被替换为从加密配置读取的兼容 shim，权限 600。
@@ -81,6 +91,8 @@ CLAWARMOR_EMAIL_ENABLED=1 clawarmor digest
 |:--|:--|:--|
 | `CLAWARMOR_BAN_THRESHOLD` | 3 | 时间窗内失败次数阈值 |
 | `CLAWARMOR_WINDOW` | 300 | 计数时间窗（秒） |
+| `CLAWARMOR_BAN_TIME` | 3600 | 首次封禁时长（秒），重复违规按 2 的幂递增 |
+| `CLAWARMOR_MAX_BAN_TIME` | 604800 | 单次封禁时长上限（秒，默认 7 天） |
 | `CLAWARMOR_INTERVAL` | 5 | 扫描间隔（秒） |
 | `CLAWARMOR_ALERT_COOLDOWN` | 86400 | 同一 IP 告警冷却（秒） |
 | `CLAWARMOR_DRY_RUN` | 0 | 1 = 只记录不封禁 |
